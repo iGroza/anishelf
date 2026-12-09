@@ -431,10 +431,10 @@ struct EpisodePickerRow: View {
                         .font(.title2)
                         .foregroundStyle(isCurrent ? ShelfStyle.accent : (progress?.completed == true ? ShelfStyle.accent.opacity(0.75) : ShelfStyle.accent))
 
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Text(episode.title)
-                                .font(.subheadline.weight(isCurrent ? .bold : .medium))
+                            Text(episodeNumberLabel)
+                                .font(.subheadline.weight(isCurrent ? .bold : .semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                             if isCurrent {
@@ -445,6 +445,14 @@ struct EpisodePickerRow: View {
                                     .padding(.vertical, 2)
                                     .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
                             }
+                        }
+
+                        if let episodeName = trimmedEpisodeName {
+                            Text(episodeName)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.84))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
                         }
 
                         HStack(spacing: 8) {
@@ -561,6 +569,20 @@ struct EpisodePickerRow: View {
                     lineWidth: isCurrent ? 1.2 : 0.75
                 )
         )
+    }
+
+    private var episodeNumberLabel: String {
+        if episode.ordinal.isFinite && episode.ordinal >= 0 && episode.ordinal < 100_000 {
+            return "Серия \(episode.ordinal.formatted(.number.precision(.fractionLength(0...1))))"
+        }
+        return "Серия ?"
+    }
+
+    private var trimmedEpisodeName: String? {
+        guard let raw = episode.name?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
     }
 
     private var leadingSymbol: String {

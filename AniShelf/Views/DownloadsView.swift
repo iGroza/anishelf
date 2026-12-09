@@ -242,6 +242,7 @@ struct DownloadsView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(record.episode.title)
                         .font(.subheadline.weight(.medium))
+                        .lineLimit(2)
 
                     HStack(spacing: 8) {
                         Text(status(record))

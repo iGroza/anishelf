@@ -298,26 +298,135 @@ struct Anime: Codable, Identifiable, Hashable {
     }
 
     /// Merges freshly fetched AniLiberty metadata (`dubs == nil`) with previously cached
-    /// non-AniLiberty dub tracks (e.g. Kodik), refreshing the AniLibria track's episodes.
+    /// non-AniLiberty dub tracks (e.g. Kodik), refreshing the AniLibria track's episodes
+    /// while preserving any previously enriched episode names and durations.
     func mergingDubs(from existing: Anime?) -> Anime {
         var copy = self
+        if copy.episodesTotal == nil {
+            copy.episodesTotal = existing?.episodesTotal
+        }
+        if (copy.description?.isEmpty ?? true), let existingDesc = existing?.description, !existingDesc.isEmpty {
+            copy.description = existingDesc
+        }
+        if copy.year == nil {
+            copy.year = existing?.year
+        }
+
+        // Preserve enriched name/duration on base AniLiberty episodes if incoming fields are nil/empty.
+        if let existingBaseEps = existing?.episodes, let incomingEps = copy.episodes {
+            let existingByOrd: [Int: Episode] = Dictionary(
+                existingBaseEps.compactMap { ep -> (Int, Episode)? in
+                    guard ep.ordinal.isFinite && ep.ordinal >= 0 else { return nil }
+                    return (Int(ep.ordinal.rounded()), ep)
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+            copy.episodes = incomingEps.map { ep in
+                var mergedEp = ep
+                if let prev = existingByOrd[Int(ep.ordinal.rounded())] {
+                    if mergedEp.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                        mergedEp.name = prev.name
+                    }
+                    if mergedEp.safeDuration == nil {
+                        mergedEp.duration = prev.duration
+                    }
+                }
+                return mergedEp
+            }
+        }
+
         if let incomingDubs = dubs, !incomingDubs.isEmpty {
-            return copy
+            return MetadataMerger.enrich(anime: copy, external: nil)
         }
         guard let existingDubs = existing?.dubs, !existingDubs.isEmpty else {
-            return copy
+            return MetadataMerger.enrich(anime: copy, external: nil)
         }
         let externalDubs = existingDubs.filter { $0.id != "aniliberty-default" }
         guard !externalDubs.isEmpty else {
-            return copy
+            return MetadataMerger.enrich(anime: copy, external: nil)
         }
         let refreshedBase = DubTrack(
             id: "aniliberty-default",
             title: "AniLibria",
             source: "AniLiberty",
-            episodes: sortedEpisodes
+            episodes: copy.sortedEpisodes
         )
         copy.dubs = [refreshedBase] + externalDubs
+        return MetadataMerger.enrich(anime: copy, external: nil)
+    }
+}
+
+enum MetadataMerger {
+    /// Enriches missing episode titles & durations across all dubs of an anime
+    /// with strict priority: current episode > sibling dubs > external (AniZip).
+    static func enrich(anime: Anime, external: ExternalAnimeMeta?) -> Anime {
+        var copy = anime
+
+        if copy.episodesTotal == nil, let count = external?.episodeCount {
+            copy.episodesTotal = count
+        }
+
+        // Collect best available sibling metadata keyed by rounded integer ordinal.
+        var siblingName: [Int: String] = [:]
+        var siblingDuration: [Int: Int] = [:]
+
+        func absorb(_ episodes: [Episode]) {
+            for ep in episodes {
+                guard ep.ordinal.isFinite && ep.ordinal >= 0 && ep.ordinal < 100_000 else { continue }
+                let key = Int(ep.ordinal.rounded())
+                if siblingName[key] == nil,
+                   let name = ep.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !name.isEmpty {
+                    siblingName[key] = name
+                }
+                if siblingDuration[key] == nil, let dur = ep.safeDuration {
+                    siblingDuration[key] = dur
+                }
+            }
+        }
+
+        // Prefer AniLiberty's base episodes first when building sibling lookup.
+        absorb(copy.sortedEpisodes)
+        for dub in copy.dubs ?? [] {
+            absorb(dub.episodes)
+        }
+
+        func enrichEpisode(_ ep: Episode) -> Episode {
+            guard ep.ordinal.isFinite && ep.ordinal >= 0 && ep.ordinal < 100_000 else { return ep }
+            let key = Int(ep.ordinal.rounded())
+            var out = ep
+
+            let hasOwnName = !(out.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if !hasOwnName {
+                if let sib = siblingName[key] {
+                    out.name = sib
+                } else if let ext = external?.episodes[key]?.title {
+                    out.name = ext
+                }
+            }
+
+            if out.safeDuration == nil {
+                if let sibDur = siblingDuration[key] {
+                    out.duration = sibDur
+                } else if let extDur = external?.episodes[key]?.durationSeconds {
+                    out.duration = extDur
+                }
+            }
+
+            return out
+        }
+
+        if let base = copy.episodes {
+            copy.episodes = base.map(enrichEpisode)
+        }
+        if let dubs = copy.dubs {
+            copy.dubs = dubs.map { dub in
+                var updated = dub
+                updated.episodes = dub.episodes.map(enrichEpisode)
+                return updated
+            }
+        }
+
         return copy
     }
 }
@@ -414,6 +523,7 @@ enum URLPolicy {
         "aniliberty.top",
         "api.aniliberty.top",
         "api.aniskip.com",
+        "api.ani.zip",
         "kodik-add.com",
         "kodik-api.com",
         "kodikplayer.com",

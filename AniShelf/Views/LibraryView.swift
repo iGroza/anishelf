@@ -131,7 +131,7 @@ struct LibraryView: View {
                             Text(item.episode.title)
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.75))
-                                .lineLimit(1)
+                                .lineLimit(2)
                             Text("\(Int(fraction * 100))%")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.white)

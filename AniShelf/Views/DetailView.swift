@@ -325,10 +325,21 @@ struct DetailView: View {
             library.updateAnime(merged)
 
             await loadKodikDubs(for: merged, forceRefresh: false)
+            await enrichEpisodeMetadata()
         } catch is CancellationError {
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
         }
+    }
+
+    private func enrichEpisodeMetadata() async {
+        guard let current = anime, let malID = current.effectiveMalID else { return }
+        let external = await EpisodeMetadataService.shared.fetchMetadata(malID: malID)
+        guard !Task.isCancelled else { return }
+        let latest = anime ?? current
+        let enriched = MetadataMerger.enrich(anime: latest, external: external)
+        anime = enriched
+        library.updateAnime(enriched)
     }
 
     private func loadKodikDubs(for baseAnime: Anime, forceRefresh: Bool) async {
