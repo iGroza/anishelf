@@ -1877,6 +1877,36 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(machine.onStallTick(deltaSeconds: 12.0), .reloadItem(attempt: 1, backoffSeconds: 1.0))
     }
 
+    // MARK: - BRAIN-NOTE-37: 2x Playback Rate & defaultRate Persistence
+
+    @MainActor
+    func testPlaybackRateDefaultRatePersistenceAcrossPauseBufferingAndEpisodeSwitch() {
+        let ep1 = makeEpisode(id: "rate-ep-1", ordinal: 1, duration: 1440)
+        let ep2 = makeEpisode(id: "rate-ep-2", ordinal: 2, duration: 1440)
+        let anime = makeAnime(id: 9300, episodes: [ep1, ep2])
+        let controller = PlaybackController(selection: PlaybackSelection(anime: anime, episode: ep1))
+
+        XCTAssertEqual(controller.rate, 1.0)
+        XCTAssertEqual(controller.player.defaultRate, 1.0)
+
+        // Selecting 2x while paused/not yet playing MUST still update defaultRate so AVPlayer uses 2x on play/resume
+        controller.setPlaybackRate(2.0)
+        XCTAssertEqual(controller.rate, 2.0)
+        XCTAssertEqual(controller.player.defaultRate, 2.0, "AVPlayer.defaultRate must be updated unconditionally to 2.0x")
+
+        // Toggle play/pause preserves 2.0x defaultRate
+        controller.togglePlayPause()
+        XCTAssertEqual(controller.player.defaultRate, 2.0)
+
+        // Switching to next episode preserves 2.0x rate and defaultRate
+        controller.selectEpisode(ep2)
+        XCTAssertEqual(controller.episode.id, ep2.id)
+        XCTAssertEqual(controller.rate, 2.0)
+        XCTAssertEqual(controller.player.defaultRate, 2.0)
+
+        controller.stop(force: true)
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

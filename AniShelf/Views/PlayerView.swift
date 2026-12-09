@@ -124,6 +124,7 @@ final class PlaybackController: NSObject, ObservableObject {
         super.init()
         player.allowsExternalPlayback = true
         player.automaticallyWaitsToMinimizeStalling = true
+        player.defaultRate = rate
         isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported()
     }
 
@@ -518,6 +519,8 @@ final class PlaybackController: NSObject, ObservableObject {
     private func beginPlayback(url: URL, position: Double?, token: UUID) {
         let item = AVPlayerItem(url: url)
         item.preferredForwardBufferDuration = 15
+        item.audioTimePitchAlgorithm = .timeDomain
+        player.defaultRate = rate
         player.replaceCurrentItem(with: item)
 
         let saved = LibraryStore.shared.progressFor(episode)
@@ -975,8 +978,10 @@ final class PlaybackController: NSObject, ObservableObject {
             longPressScrub = nil
         }
         if wasPlayingBeforeLongPress {
+            player.defaultRate = rate
             player.playImmediately(atRate: rate)
         } else {
+            player.defaultRate = rate
             player.pause()
         }
     }
@@ -1025,6 +1030,7 @@ final class PlaybackController: NSObject, ObservableObject {
             save()
         } else {
             bufferingMachine.setUserPaused(false)
+            player.defaultRate = rate
             player.playImmediately(atRate: rate)
             scheduleControlsAutoHide()
         }
@@ -1051,9 +1057,11 @@ final class PlaybackController: NSObject, ObservableObject {
     }
 
     func setPlaybackRate(_ newRate: Float) {
-        rate = newRate
-        if player.timeControlStatus == .playing {
-            player.rate = newRate
+        let clamped = min(max(newRate, 0.25), 4.0)
+        rate = clamped
+        player.defaultRate = clamped
+        if !bufferingMachine.isUserPaused {
+            player.rate = clamped
         }
         updateNowPlayingInfo()
     }
@@ -1228,13 +1236,19 @@ final class PlaybackController: NSObject, ObservableObject {
 
         center.playCommand.isEnabled = true
         remoteCommandTokens.append(center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.player.playImmediately(atRate: self?.rate ?? 1) }
+            Task { @MainActor in
+                guard let self else { return }
+                self.bufferingMachine.setUserPaused(false)
+                self.player.defaultRate = self.rate
+                self.player.playImmediately(atRate: self.rate)
+            }
             return .success
         })
 
         center.pauseCommand.isEnabled = true
         remoteCommandTokens.append(center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in
+                self?.bufferingMachine.setUserPaused(true)
                 self?.player.pause()
                 self?.save()
             }
