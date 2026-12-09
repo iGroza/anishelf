@@ -30,7 +30,8 @@ struct DetailView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("О тайтле").font(.headline)
                             Text(description)
-                                .font(.subheadline).foregroundStyle(.secondary)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                                 .lineSpacing(4)
                                 .lineLimit(expandedDescription ? nil : 5)
                             Button(expandedDescription ? "Свернуть" : "Читать дальше") {
@@ -44,41 +45,64 @@ struct DetailView: View {
                     ShelfErrorView(message: error) { Task { await load() } }
                 } else {
                     ProgressView("Загружаем тайтл…")
-                        .frame(maxWidth: .infinity).padding(.top, 100)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 100)
                 }
             }
             .padding(20)
         }
         .shelfBackground()
         .navigationTitle(anime?.title ?? "Аниме")
+        #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        #endif
         .task { await load() }
         .refreshable { await load() }
-        .fullScreenCover(item: $selection) { PlayerView(selection: $0) }
-        .alert("Не удалось сохранить", isPresented: Binding(
-            get: { library.errorMessage != nil },
-            set: { if !$0 { library.errorMessage = nil } }
-        )) {
+        .playerPresentation(selection: $selection)
+        .alert(
+            "Не удалось сохранить",
+            isPresented: Binding(
+                get: { library.errorMessage != nil },
+                set: { if !$0 { library.errorMessage = nil } }
+            )
+        ) {
             Button("Понятно", role: .cancel) { library.errorMessage = nil }
-        } message: { Text(library.errorMessage ?? "") }
+        } message: {
+            Text(library.errorMessage ?? "")
+        }
     }
 
     private func header(_ anime: Anime) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: 20) {
                 PosterView(url: anime.posterURL)
                     .frame(width: 120, height: 174)
                     .clipShape(RoundedRectangle(cornerRadius: 18))
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
                     Text(anime.isOngoing == true ? "ВЫХОДИТ" : "АНИМЕ")
-                        .font(.caption2.weight(.bold)).tracking(1.5)
+                        .font(.caption2.weight(.bold))
+                        .tracking(1.5)
                         .foregroundStyle(ShelfStyle.accent)
-                    Text(anime.title).font(.title3.weight(.bold))
-                    if let year = anime.year {
-                        Text(String(year)).font(.subheadline).foregroundStyle(.secondary)
+                    Text(anime.title)
+                        .font(.title3.weight(.bold))
+                    if let english = anime.name.english, !english.isEmpty {
+                        Text(english)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    Text("Серий: \(anime.sortedEpisodes.count)")
-                        .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        if let year = anime.year {
+                            Text(String(year))
+                        }
+                        Text("Серий: \(anime.sortedEpisodes.count)")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    if let genres = anime.genres, !genres.isEmpty {
+                        Text(genres.prefix(4).map(\.name).joined(separator: " · "))
+                            .font(.caption2)
+                            .foregroundStyle(ShelfStyle.accent.opacity(0.85))
+                    }
                 }
             }
             Button {
@@ -90,15 +114,20 @@ struct DetailView: View {
                     Task { await downloads.reconcile() }
                 }
             } label: {
-                Label(library.isSubscribed(anime.id) ? "На моей полке" : "Добавить на полку",
-                      systemImage: library.isSubscribed(anime.id) ? "checkmark" : "plus")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity).padding(.vertical, 7)
+                Label(
+                    library.isSubscribed(anime.id) ? "На моей полке" : "Добавить на полку",
+                    systemImage: library.isSubscribed(anime.id) ? "checkmark" : "plus"
+                )
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
             }
             .buttonStyle(.borderedProminent)
             .foregroundStyle(ShelfStyle.background)
-            Text("На полке серии загружаются заранее — включая новые. Глубина загрузки задаётся в настройках.")
-                .font(.caption).foregroundStyle(.secondary)
+
+            Text("На полке следующие серии (до \(library.preferences.lookAhead)) загружаются заранее — включая новые.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -110,8 +139,11 @@ struct DetailView: View {
                 if loading { ProgressView().controlSize(.small) }
             }
             if anime.sortedEpisodes.isEmpty {
-                ContentUnavailableView("Серий пока нет", systemImage: "clock",
-                                       description: Text("Добавьте тайтл на полку, чтобы отслеживать новые серии."))
+                ContentUnavailableView(
+                    "Серий пока нет",
+                    systemImage: "clock",
+                    description: Text("Добавьте тайтл на полку, чтобы отслеживать новые серии.")
+                )
             } else {
                 LazyVStack(spacing: 9) {
                     ForEach(anime.sortedEpisodes) { episode in
@@ -164,20 +196,28 @@ private struct EpisodeListRow: View {
             Button(action: play) {
                 HStack(spacing: 12) {
                     Image(systemName: progress?.completed == true ? "checkmark.circle.fill" : "play.circle.fill")
-                        .font(.title2).foregroundStyle(ShelfStyle.accent)
+                        .font(.title2)
+                        .foregroundStyle(ShelfStyle.accent)
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(episode.title).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                        Text(episode.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
                         if progress?.completed == true {
-                            Text("Просмотрено").font(.caption).foregroundStyle(.secondary)
+                            Text("Просмотрено")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         } else if let progress, progress.duration > 0, progress.seconds > 0 {
                             ProgressView(value: min(1, max(0, progress.seconds / progress.duration)))
                                 .tint(ShelfStyle.accent)
                         } else if !playable {
-                            Text("Видео пока недоступно").font(.caption).foregroundStyle(.secondary)
+                            Text("Видео пока недоступно")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                         if let record {
-                            Text(record.status == .completed ? "Скачано" : record.status == .failed ? "Ошибка загрузки" : record.status == .queued ? "В очереди" : "Загрузка \(Int(record.progress * 100))%")
-                                .font(.caption2).foregroundStyle(.secondary)
+                            Text(downloadLabel(for: record))
+                                .font(.caption2)
+                                .foregroundStyle(record.status == .failed ? Color.orange : .secondary)
                         }
                     }
                     Spacer(minLength: 0)
@@ -186,28 +226,49 @@ private struct EpisodeListRow: View {
             }
             .buttonStyle(.plain)
             .disabled(!playable)
+
             Menu {
                 if let record {
                     if record.status == .failed {
-                        Button("Повторить загрузку", systemImage: "arrow.clockwise") { downloads.retry(record) }
+                        Button("Повторить загрузку", systemImage: "arrow.clockwise") {
+                            downloads.retry(record)
+                        }
                     }
-                    Button("Удалить загрузку", systemImage: "trash", role: .destructive) { downloads.remove(record) }
+                    Button("Удалить загрузку", systemImage: "trash", role: .destructive) {
+                        downloads.remove(record)
+                    }
                 } else {
                     Button("Скачать", systemImage: "arrow.down.circle") {
                         downloads.enqueue(anime: anime, episode: episode)
                     }
                     .disabled(episode.streamURL(quality: library.preferences.quality) == nil)
                 }
-                Button("Отметить просмотренным", systemImage: "checkmark.circle") {
-                    library.markWatched(episode)
-                    Task { await downloads.reconcile() }
+                if progress?.completed == true {
+                    Button("Снять отметку просмотра", systemImage: "circle") {
+                        library.markUnwatched(episode)
+                    }
+                } else {
+                    Button("Отметить просмотренным", systemImage: "checkmark.circle") {
+                        library.markWatched(episode)
+                        Task { await downloads.reconcile() }
+                    }
                 }
             } label: {
-                Image(systemName: "ellipsis").frame(width: 36, height: 44)
+                Image(systemName: "ellipsis")
+                    .frame(width: 36, height: 44)
             }
             .accessibilityLabel("Действия: \(episode.title)")
         }
         .padding(13)
         .background(ShelfStyle.card, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func downloadLabel(for record: DownloadRecord) -> String {
+        switch record.status {
+        case .completed: return "Скачано"
+        case .failed: return "Ошибка загрузки"
+        case .queued: return "В очереди"
+        case .downloading: return "Загрузка \(Int(min(1, max(0, record.progress)) * 100))%"
+        }
     }
 }

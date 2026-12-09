@@ -1,45 +1,73 @@
 import SwiftUI
-import BackgroundTasks
+#if os(iOS)
 import AVFAudio
+import BackgroundTasks
+#endif
 
 @main
 struct AniShelfApp: App {
+    #if os(iOS)
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    #endif
     @Environment(\.scenePhase) private var phase
+
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(LibraryStore.shared)
                 .environmentObject(DownloadManager.shared)
+                .environmentObject(ICloudProgressSync.shared)
                 .preferredColorScheme(.dark)
                 .task {
                     guard !Self.isTesting else { return }
                     await DownloadManager.shared.reconcile()
                     await LibraryStore.shared.refreshSubscriptions()
+                    #if os(iOS)
                     BackgroundRefresh.schedule()
+                    #elseif os(macOS)
+                    MacPeriodicRefresh.shared.start()
+                    #endif
                 }
-                .onChange(of: phase) { _, phase in
+                .onChange(of: phase) { _, newPhase in
                     guard !Self.isTesting else { return }
-                    if phase == .active {
+                    if newPhase == .active {
                         Task {
                             await DownloadManager.shared.reconcile()
                             await LibraryStore.shared.refreshSubscriptions()
                         }
-                    } else if phase == .background { BackgroundRefresh.schedule() }
+                    } else if newPhase == .background {
+                        #if os(iOS)
+                        BackgroundRefresh.schedule()
+                        #endif
+                    }
                 }
         }
+        #if os(macOS)
+        .defaultSize(width: 1180, height: 780)
+        #endif
     }
-    static var isTesting: Bool { ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil }
+
+    static var isTesting: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
 }
 
+#if os(iOS)
 final class AppDelegate: NSObject, UIApplicationDelegate {
-    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
         BackgroundRefresh.register()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         return true
     }
-    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
-                     completionHandler: @escaping () -> Void) {
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
         DownloadManager.shared.handleBackgroundEvents(identifier: identifier, completion: completionHandler)
     }
 }
@@ -47,6 +75,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 @MainActor
 enum BackgroundRefresh {
     static let identifier = "personal.anishelf.refresh"
+
     static func register() {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
             Task { @MainActor in
@@ -60,11 +89,36 @@ enum BackgroundRefresh {
             }
         }
     }
+
     static func schedule() {
         guard !AniShelfApp.isTesting else { return }
         let request = BGAppRefreshTaskRequest(identifier: identifier)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 30 * 60)
-        do { try BGTaskScheduler.shared.submit(request) }
-        catch { /* iOS may disable background refresh; foreground refresh remains available. */ }
+        do {
+            try BGTaskScheduler.shared.submit(request)
+        } catch {
+            // iOS may disallow background refresh on Simulator or when disabled in system settings.
+        }
     }
 }
+#endif
+
+#if os(macOS)
+@MainActor
+final class MacPeriodicRefresh {
+    static let shared = MacPeriodicRefresh()
+    private var task: Task<Void, Never>?
+
+    func start() {
+        guard task == nil else { return }
+        task = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30 * 60))
+                guard !Task.isCancelled else { return }
+                await DownloadManager.shared.reconcile()
+                await LibraryStore.shared.refreshSubscriptions()
+            }
+        }
+    }
+}
+#endif

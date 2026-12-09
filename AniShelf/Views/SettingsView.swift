@@ -3,46 +3,69 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var icloud: ICloudProgressSync
+    @State private var cacheClearedNotice = false
 
     var body: some View {
         Form {
             Section {
                 HStack(spacing: 15) {
                     Image(systemName: "play.rectangle.on.rectangle.fill")
-                        .font(.largeTitle).foregroundStyle(ShelfStyle.accent)
+                        .font(.largeTitle)
+                        .foregroundStyle(ShelfStyle.accent)
                     VStack(alignment: .leading, spacing: 5) {
                         Text("AniShelf").font(.title2.bold())
                         Text("Ваши истории. В вашем темпе.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.vertical, 8)
             }
             .listRowBackground(ShelfStyle.card)
-            Section("Просмотр") {
+
+            Section("Просмотр и плеер") {
                 Picker("Качество видео", selection: $library.preferences.quality) {
                     ForEach(VideoQuality.allCases) { quality in
                         Text(quality.title).tag(quality)
                     }
                 }
                 Toggle("Следующая серия автоматически", isOn: $library.preferences.autoPlayNext)
+                Toggle("Автопропуск опенинга", isOn: $library.preferences.autoSkipIntro)
+                Toggle("Автопропуск эндинга", isOn: $library.preferences.autoSkipOutro)
             }
             .listRowBackground(ShelfStyle.card)
+
             Section {
                 Toggle("Загрузка по сотовой сети", isOn: $library.preferences.allowsCellular)
                 Stepper(value: $library.preferences.lookAhead, in: 1...200) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Серий вперёд: \(library.preferences.lookAhead)")
                         Text("Для каждого тайтла на полке")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                Slider(value: Binding(
-                    get: { Double(library.preferences.lookAhead) },
-                    set: { library.preferences.lookAhead = Int($0) }
-                ), in: 1...200, step: 1)
+                Slider(
+                    value: Binding(
+                        get: { Double(library.preferences.lookAhead) },
+                        set: { library.preferences.lookAhead = Int($0) }
+                    ),
+                    in: 1...200,
+                    step: 1
+                )
                 .accessibilityLabel("Количество серий для автозагрузки")
                 .accessibilityValue("\(library.preferences.lookAhead)")
+
+                Toggle(isOn: $library.preferences.autoCleanupWatched) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Автоочистка просмотренных")
+                        Text("Удалять скачанную серию через 1 день после просмотра")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 Button("Проверить новые серии") {
                     Task {
                         await library.refreshSubscriptions()
@@ -53,16 +76,59 @@ struct SettingsView: View {
             } header: {
                 Text("Загрузки")
             } footer: {
-                Text("По умолчанию сохраняем 50 следующих серий после последней просмотренной. Новые серии добавляются при обновлении полки. iOS определяет время фоновой работы. Изменение качества применяется к новым загрузкам; скачанные файлы не заменяются.")
+                Text("По умолчанию сохраняем до 50 следующих серий после последней просмотренной. Новые серии добавляются при обновлении полки. iOS сама выбирает время фонового обновления. Изменение качества применяется к новым загрузкам.")
             }
             .listRowBackground(ShelfStyle.card)
+
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: icloud.status.isAvailable ? "icloud.fill" : "icloud.slash")
+                        .foregroundStyle(icloud.status.isAvailable ? ShelfStyle.accent : .secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Синхронизация прогресса")
+                        Text(icloud.status.title)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Button("Синхронизировать сейчас") {
+                    Task { await library.syncProgressWithICloud() }
+                }
+                .disabled(!icloud.status.isAvailable || icloud.status == .syncing)
+            } header: {
+                Text("iCloud Drive")
+            } footer: {
+                Text("Через iCloud Drive синхронизируется только прогресс просмотра (JSON). Скачанные видео хранятся исключительно на устройстве и исключены из резервных копий iCloud.")
+            }
+            .listRowBackground(ShelfStyle.card)
+
+            Section("Хранилище") {
+                Button("Очистить кэш постеров") {
+                    Task {
+                        await ImageLoader.shared.clearCache()
+                        cacheClearedNotice = true
+                    }
+                }
+                if cacheClearedNotice {
+                    Text("Кэш постеров очищен.")
+                        .font(.caption)
+                        .foregroundStyle(ShelfStyle.accent)
+                }
+            }
+            .listRowBackground(ShelfStyle.card)
+
             Section {
                 LabeledContent("Источник", value: "AniLiberty")
-                Text("Без аккаунтов, рекламы и сторонней аналитики. История просмотра и полка хранятся на этом устройстве.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            } header: { Text("О приложении") }
+                LabeledContent("Платформа", value: platformLabel)
+                Text("Без аккаунтов, рекламы и сторонней аналитики. Личное приложение для iOS и macOS.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("О приложении")
+            }
             .listRowBackground(ShelfStyle.card)
         }
+        .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .shelfBackground()
         .navigationTitle("Настройки")
@@ -72,5 +138,13 @@ struct SettingsView: View {
         .onChange(of: library.preferences.allowsCellular) { _, _ in
             Task { await downloads.reconcile() }
         }
+    }
+
+    private var platformLabel: String {
+        #if os(macOS)
+        return "macOS"
+        #else
+        return "iOS / iPadOS"
+        #endif
     }
 }

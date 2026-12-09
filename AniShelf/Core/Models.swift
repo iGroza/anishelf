@@ -1,7 +1,26 @@
 import Foundation
 
-struct AnimeName: Codable, Hashable { var main: String; var english: String? }
-struct Poster: Codable, Hashable { var src: String?; var preview: String? }
+struct AnimeName: Codable, Hashable {
+    var main: String
+    var english: String?
+}
+
+struct Poster: Codable, Hashable {
+    var src: String?
+    var preview: String?
+    var thumbnail: String?
+}
+
+struct PublishDay: Codable, Hashable {
+    var value: Int?
+    var description: String?
+}
+
+struct AnimeGenre: Codable, Hashable, Identifiable {
+    var id: Int
+    var name: String
+}
+
 struct Anime: Codable, Identifiable, Hashable {
     let id: Int
     var name: AnimeName
@@ -9,19 +28,45 @@ struct Anime: Codable, Identifiable, Hashable {
     var description: String?
     var year: Int?
     var episodes: [Episode]?
+    var episodesTotal: Int?
     var isOngoing: Bool?
+    var publishDay: PublishDay?
+    var genres: [AnimeGenre]?
+
     var title: String { name.main }
+
     var posterURL: URL? {
-        guard let path = poster?.preview ?? poster?.src else { return nil }
-        return URLPolicy.remote(path.hasPrefix("/") ? "https://aniliberty.top" + path : path)
+        guard let path = poster?.preview ?? poster?.src ?? poster?.thumbnail else { return nil }
+        let absolute = path.hasPrefix("/") ? "https://aniliberty.top" + path : path
+        return URLPolicy.remote(absolute, kind: .poster)
     }
+
     var sortedEpisodes: [Episode] {
         var ids = Set<String>()
-        return (episodes ?? []).filter { $0.ordinal.isFinite && $0.ordinal >= 0 && $0.ordinal < 100_000 && ids.insert($0.id).inserted }
+        return (episodes ?? [])
+            .filter { $0.ordinal.isFinite && $0.ordinal >= 0 && $0.ordinal < 100_000 && ids.insert($0.id).inserted }
             .sorted { $0.ordinal == $1.ordinal ? $0.id < $1.id : $0.ordinal < $1.ordinal }
     }
 }
-struct SkipInterval: Codable, Hashable { var start: Double?; var stop: Double? }
+
+struct ScheduleEntry: Decodable, Identifiable, Hashable {
+    var id: Int { release.id }
+    var release: Anime
+    var nextReleaseEpisodeNumber: Int?
+}
+
+struct SkipInterval: Codable, Hashable {
+    var start: Double?
+    var stop: Double?
+
+    var validRange: (start: Double, stop: Double)? {
+        guard let start, let stop,
+              start.isFinite, stop.isFinite,
+              start >= 0, stop > start, stop <= 86_400 else { return nil }
+        return (start, stop)
+    }
+}
+
 struct Episode: Codable, Identifiable, Hashable {
     let id: String
     var name: String?
@@ -32,60 +77,306 @@ struct Episode: Codable, Identifiable, Hashable {
     var opening: SkipInterval?
     var ending: SkipInterval?
     var duration: Int?
-    var title: String {
-        let number = ordinal.isFinite ? ordinal.formatted(.number.precision(.fractionLength(0...1))) : "?"
-        return "Серия \(number)" + ((name?.isEmpty == false) ? " · \(name!)" : "")
+
+    var safeDuration: Int? {
+        guard let duration, duration > 0, duration <= 86_400 else { return nil }
+        return duration
     }
+
+    var title: String {
+        let number: String
+        if ordinal.isFinite && ordinal >= 0 && ordinal < 100_000 {
+            number = ordinal.formatted(.number.precision(.fractionLength(0...1)))
+        } else {
+            number = "?"
+        }
+        if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Серия \(number) · \(name)"
+        }
+        return "Серия \(number)"
+    }
+
+    var availableQualities: [VideoQuality] {
+        VideoQuality.allCases.filter { exactStreamURL(quality: $0) != nil }
+    }
+
+    func exactStreamURL(quality: VideoQuality) -> URL? {
+        switch quality {
+        case .p480: return URLPolicy.remote(hls480, kind: .stream)
+        case .p720: return URLPolicy.remote(hls720, kind: .stream)
+        case .p1080: return URLPolicy.remote(hls1080, kind: .stream)
+        }
+    }
+
     func streamURL(quality: VideoQuality) -> URL? {
         let choices: [String?]
         switch quality {
         case .p480: choices = [hls480, hls720, hls1080]
-        case .p720: choices = [hls720, hls480, hls1080]
+        case .p720: choices = [hls720, hls1080, hls480]
         case .p1080: choices = [hls1080, hls720, hls480]
         }
-        return choices.compactMap(URLPolicy.remote).first
+        return choices.compactMap { URLPolicy.remote($0, kind: .stream) }.first
     }
 }
+
 enum VideoQuality: String, Codable, CaseIterable, Identifiable {
     case p480, p720, p1080
     var id: String { rawValue }
     var title: String { String(rawValue.dropFirst()) + "p" }
 }
+
 enum URLPolicy {
-    static func remote(_ string: String?) -> URL? {
-        guard let string, let url = URL(string: string), url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased(), !host.isEmpty, url.user == nil, url.password == nil,
-              url.port == nil || url.port == 443, host.contains("."), !host.hasSuffix(".local"),
-              !host.hasSuffix(".localhost"), !host.contains(":"),
-              !host.allSatisfy({ $0.isNumber || $0 == "." }) else { return nil }
+    enum ResourceKind {
+        case api
+        case poster
+        case stream
+    }
+
+    private static let apiExactHosts: Set<String> = [
+        "aniliberty.top",
+        "api.aniliberty.top"
+    ]
+
+    private static let posterExactHosts: Set<String> = [
+        "aniliberty.top",
+        "anilibria.top",
+        "anilibria.tv",
+        "anilibria.wtf",
+        "static-libria.weekstorm.one"
+    ]
+
+    private static let posterAllowedSuffixes: [String] = [
+        ".aniliberty.top",
+        ".anilibria.top",
+        ".anilibria.tv",
+        ".anilibria.wtf",
+        ".libria.fun"
+    ]
+
+    private static let streamExactHosts: Set<String> = [
+        "aniliberty.top",
+        "anilibria.top",
+        "anilibria.tv",
+        "anilibria.wtf",
+        "libria.fun"
+    ]
+
+    private static let streamAllowedSuffixes: [String] = [
+        ".libria.fun",
+        ".aniliberty.top",
+        ".anilibria.top",
+        ".anilibria.tv",
+        ".anilibria.wtf"
+    ]
+
+    static func remote(_ string: String?, kind: ResourceKind = .stream) -> URL? {
+        guard let raw = string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw.count <= 4096,
+              let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty,
+              url.user == nil,
+              url.password == nil,
+              url.port == nil || url.port == 443,
+              host.contains("."),
+              !host.hasSuffix("."),
+              !host.hasPrefix("."),
+              !host.contains(".."),
+              !host.hasSuffix(".local"),
+              !host.hasSuffix(".localhost"),
+              !host.contains(":"),
+              !host.allSatisfy({ $0.isNumber || $0 == "." }) else {
+            return nil
+        }
+
+        guard isHostAllowed(host, kind: kind) else { return nil }
         return url
     }
+
+    static func isHostAllowed(_ host: String, kind: ResourceKind) -> Bool {
+        let normalized = host.lowercased()
+        switch kind {
+        case .api:
+            return apiExactHosts.contains(normalized)
+        case .poster:
+            return posterExactHosts.contains(normalized)
+                || posterAllowedSuffixes.contains(where: { normalized.hasSuffix($0) })
+        case .stream:
+            return streamExactHosts.contains(normalized)
+                || streamAllowedSuffixes.contains(where: { normalized.hasSuffix($0) })
+        }
+    }
 }
-struct CatalogPage: Decodable { var data: [Anime]; var meta: CatalogMeta }
-struct CatalogMeta: Decodable { var pagination: CatalogPagination }
-struct CatalogPagination: Decodable { var totalPages: Int }
-struct PlaybackProgress: Codable {
+
+struct CatalogPage: Decodable {
+    var data: [Anime]
+    var meta: CatalogMeta
+}
+
+struct CatalogMeta: Decodable {
+    var pagination: CatalogPagination
+}
+
+struct CatalogPagination: Decodable {
+    var totalPages: Int
+}
+
+struct PlaybackProgress: Codable, Equatable {
     var seconds: Double
     var duration: Double
     var completed: Bool
+    var completedAt: Date?
     var updatedAt: Date
+
+    init(seconds: Double, duration: Double, completed: Bool, completedAt: Date? = nil, updatedAt: Date = Date()) {
+        self.seconds = seconds.isFinite ? max(0, seconds) : 0
+        self.duration = duration.isFinite ? max(0, duration) : 0
+        self.completed = completed
+        self.completedAt = completed ? (completedAt ?? updatedAt) : nil
+        self.updatedAt = updatedAt
+    }
+
+    var sanitized: PlaybackProgress {
+        let safeDuration = duration.isFinite && duration > 0 ? min(duration, 86_400) : 0
+        let safeSeconds = seconds.isFinite && seconds >= 0 ? (safeDuration > 0 ? min(seconds, safeDuration) : min(seconds, 86_400)) : 0
+        return PlaybackProgress(
+            seconds: safeSeconds,
+            duration: safeDuration,
+            completed: completed,
+            completedAt: completed ? (completedAt ?? updatedAt) : nil,
+            updatedAt: updatedAt
+        )
+    }
 }
-struct Subscription: Codable, Identifiable { var id: Int { anime.id }; var anime: Anime }
-struct Preferences: Codable {
+
+struct Subscription: Codable, Identifiable {
+    var id: Int { anime.id }
+    var anime: Anime
+}
+
+struct Preferences: Codable, Equatable {
     var quality: VideoQuality = .p720
-    var allowsCellular = true
-    var lookAhead = 50
-    var autoPlayNext = true
+    var allowsCellular: Bool = true
+    var lookAhead: Int = 50
+    var autoPlayNext: Bool = true
+    var autoSkipIntro: Bool = false
+    var autoSkipOutro: Bool = false
+    var autoCleanupWatched: Bool = false
+
+    init(
+        quality: VideoQuality = .p720,
+        allowsCellular: Bool = true,
+        lookAhead: Int = 50,
+        autoPlayNext: Bool = true,
+        autoSkipIntro: Bool = false,
+        autoSkipOutro: Bool = false,
+        autoCleanupWatched: Bool = false
+    ) {
+        self.quality = quality
+        self.allowsCellular = allowsCellular
+        self.lookAhead = min(max(lookAhead, 1), 200)
+        self.autoPlayNext = autoPlayNext
+        self.autoSkipIntro = autoSkipIntro
+        self.autoSkipOutro = autoSkipOutro
+        self.autoCleanupWatched = autoCleanupWatched
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case quality, allowsCellular, lookAhead, autoPlayNext, autoSkipIntro, autoSkipOutro, autoCleanupWatched
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        quality = (try? c.decode(VideoQuality.self, forKey: .quality)) ?? .p720
+        allowsCellular = (try? c.decode(Bool.self, forKey: .allowsCellular)) ?? true
+        let rawLookAhead = (try? c.decode(Int.self, forKey: .lookAhead)) ?? 50
+        lookAhead = min(max(rawLookAhead, 1), 200)
+        autoPlayNext = (try? c.decode(Bool.self, forKey: .autoPlayNext)) ?? true
+        autoSkipIntro = (try? c.decode(Bool.self, forKey: .autoSkipIntro)) ?? false
+        autoSkipOutro = (try? c.decode(Bool.self, forKey: .autoSkipOutro)) ?? false
+        autoCleanupWatched = (try? c.decode(Bool.self, forKey: .autoCleanupWatched)) ?? false
+    }
 }
-struct PlaybackSelection: Identifiable { var id: String { episode.id }; var anime: Anime; var episode: Episode }
+
+struct PlaybackSelection: Identifiable {
+    var id: String { episode.id }
+    var anime: Anime
+    var episode: Episode
+}
 
 enum DownloadPlanner {
     /// Count actual playable episodes, not ordinal arithmetic (specials and gaps are valid).
     static func window(anime: Anime, progress: [String: PlaybackProgress], limit: Int) -> [Episode] {
         let episodes = anime.sortedEpisodes
-        let last = episodes.filter { progress[$0.id]?.completed == true }.map(\.ordinal).max()
-        return Array(episodes.filter {
-            (last == nil || $0.ordinal > last!) && $0.streamURL(quality: .p720) != nil
-        }.prefix(max(1, min(limit, 200))))
+        let lastCompletedOrdinal = episodes
+            .filter { progress[$0.id]?.completed == true }
+            .map(\.ordinal)
+            .max()
+        let clampedLimit = max(1, min(limit, 200))
+        return Array(
+            episodes.filter { episode in
+                let isAfterLast = lastCompletedOrdinal == nil || episode.ordinal > lastCompletedOrdinal!
+                return isAfterLast && episode.streamURL(quality: .p720) != nil
+            }
+            .prefix(clampedLimit)
+        )
+    }
+}
+
+enum CleanupPlanner {
+    static let defaultRetentionInterval: TimeInterval = 24 * 60 * 60
+
+    static func expiredEpisodeIDs(
+        records: [DownloadRecord],
+        progress: [String: PlaybackProgress],
+        now: Date = Date(),
+        retentionInterval: TimeInterval = defaultRetentionInterval,
+        enabled: Bool
+    ) -> Set<String> {
+        guard enabled, retentionInterval >= 0 else { return [] }
+        let cutoff = now.addingTimeInterval(-retentionInterval)
+        var expired = Set<String>()
+        for record in records where record.status == .completed {
+            guard let entry = progress[record.id], entry.completed else { continue }
+            let watchedAt = entry.completedAt ?? entry.updatedAt
+            if watchedAt <= cutoff {
+                expired.insert(record.id)
+            }
+        }
+        return expired
+    }
+}
+
+enum ProgressSyncMerger {
+    static func merge(
+        local: [String: PlaybackProgress],
+        remote: [String: PlaybackProgress]
+    ) -> [String: PlaybackProgress] {
+        var merged: [String: PlaybackProgress] = [:]
+        let allKeys = Set(local.keys).union(remote.keys)
+        for key in allKeys {
+            let l = local[key]?.sanitized
+            let r = remote[key]?.sanitized
+            switch (l, r) {
+            case let (lhs?, nil):
+                merged[key] = lhs
+            case let (nil, rhs?):
+                merged[key] = rhs
+            case let (lhs?, rhs?):
+                merged[key] = pickNewer(lhs, rhs)
+            case (nil, nil):
+                break
+            }
+        }
+        return merged
+    }
+
+    private static func pickNewer(_ lhs: PlaybackProgress, _ rhs: PlaybackProgress) -> PlaybackProgress {
+        if lhs.updatedAt > rhs.updatedAt { return lhs }
+        if rhs.updatedAt > lhs.updatedAt { return rhs }
+        if lhs.completed != rhs.completed { return lhs.completed ? lhs : rhs }
+        return lhs.seconds >= rhs.seconds ? lhs : rhs
     }
 }

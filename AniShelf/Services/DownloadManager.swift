@@ -23,11 +23,12 @@ struct DownloadRecord: Codable, Identifiable {
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
     static let shared = DownloadManager()
+
     @Published private(set) var records: [DownloadRecord] = []
     @Published var errorMessage: String?
-    var backgroundCompletion: (() -> Void)?
 
     private let persistenceName = "downloads.json"
+    private let suppressionsName = "download-suppressions.json"
     private var manualSession: AVAssetDownloadURLSession!
     private var automaticSession: AVAssetDownloadURLSession!
     private var tasks: [String: AVAssetDownloadTask] = [:]
@@ -39,7 +40,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private override init() {
         super.init()
         records = DiskStore.read([DownloadRecord].self, name: persistenceName) ?? []
-        suppressedEpisodeIDs = Set(DiskStore.read([String].self, name: "download-suppressions.json") ?? [])
+        suppressedEpisodeIDs = Set(DiskStore.read([String].self, name: suppressionsName) ?? [])
         manualSession = makeSession(automatic: false)
         automaticSession = makeSession(automatic: true)
         Task { await reconcile() }
@@ -47,10 +48,9 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func makeSession(automatic: Bool) -> AVAssetDownloadURLSession {
         let suffix = automatic ? "automatic" : "manual"
-        let configuration = URLSessionConfiguration.background(withIdentifier: "app.anishelf.downloads.\(suffix)")
+        let configuration = URLSessionConfiguration.background(withIdentifier: "personal.anishelf.downloads.\(suffix)")
         configuration.isDiscretionary = automatic
         configuration.sessionSendsLaunchEvents = true
-        // The asset captures the user's cellular preference when a download starts.
         configuration.allowsCellularAccess = true
         return AVAssetDownloadURLSession(configuration: configuration, assetDownloadDelegate: self, delegateQueue: .main)
     }
@@ -63,8 +63,17 @@ final class DownloadManager: NSObject, ObservableObject {
         guard episode.streamURL(quality: quality) != nil else { return }
         var metadata = anime
         metadata.episodes = nil
-        records.append(DownloadRecord(id: episode.id, anime: metadata, episode: episode,
-                                      status: .queued, progress: 0, automatic: automatic, quality: quality))
+        records.append(
+            DownloadRecord(
+                id: episode.id,
+                anime: metadata,
+                episode: episode,
+                status: .queued,
+                progress: 0,
+                automatic: automatic,
+                quality: quality
+            )
+        )
         guard persist() else { return }
         drainQueue()
     }
@@ -75,10 +84,14 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func removeRecords(episodeIDs: Set<String>) {
+        guard !episodeIDs.isEmpty else { return }
         let removed = records.filter { episodeIDs.contains($0.id) }
         records.removeAll { episodeIDs.contains($0.id) }
         for current in removed {
-            if let attempt = current.attemptID { tasks[attempt]?.cancel() }
+            if let attempt = current.attemptID {
+                tasks[attempt]?.cancel()
+                tasks.removeValue(forKey: attempt)
+            }
             deleteAsset(relativePath: current.localPath)
             deleteAsset(relativePath: current.pendingPath)
         }
@@ -90,7 +103,10 @@ final class DownloadManager: NSObject, ObservableObject {
         guard let index = records.firstIndex(where: { $0.id == record.id }),
               records[index].status == .failed else { return }
         suppressedEpisodeIDs.remove(record.id)
-        if let oldAttempt = records[index].attemptID { tasks[oldAttempt]?.cancel() }
+        if let oldAttempt = records[index].attemptID {
+            tasks[oldAttempt]?.cancel()
+            tasks.removeValue(forKey: oldAttempt)
+        }
         deleteAsset(relativePath: records[index].pendingPath)
         records[index].attemptID = nil
         records[index].pendingPath = nil
@@ -118,6 +134,17 @@ final class DownloadManager: NSObject, ObservableObject {
         removeRecords(episodeIDs: Set(obsolete.map(\.id)))
     }
 
+    func runAutoCleanup(now: Date = Date()) {
+        let expired = CleanupPlanner.expiredEpisodeIDs(
+            records: records,
+            progress: LibraryStore.shared.progress,
+            now: now,
+            enabled: LibraryStore.shared.preferences.autoCleanupWatched
+        )
+        guard !expired.isEmpty else { return }
+        removeRecords(episodeIDs: expired)
+    }
+
     func handleBackgroundEvents(identifier: String, completion: @escaping () -> Void) {
         backgroundCompletions[identifier] = completion
     }
@@ -126,7 +153,9 @@ final class DownloadManager: NSObject, ObservableObject {
         guard let record = records.first(where: { $0.id == episodeID && $0.status == .completed }),
               let path = record.localPath,
               let url = assetURL(relativePath: path),
-              FileManager.default.fileExists(atPath: url.path) else { return nil }
+              FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
         return url
     }
 
@@ -134,9 +163,11 @@ final class DownloadManager: NSObject, ObservableObject {
         guard !reconciling else { return }
         reconciling = true
         defer { reconciling = false }
+
         let manual = await allTasks(in: manualSession)
         let automatic = await allTasks(in: automaticSession)
         var recovered: [String: AVAssetDownloadTask] = [:]
+
         for task in manual + automatic {
             guard let assetTask = task as? AVAssetDownloadTask,
                   let attempt = task.taskDescription,
@@ -147,17 +178,18 @@ final class DownloadManager: NSObject, ObservableObject {
             recovered[attempt] = assetTask
             if task.state == .suspended { assetTask.resume() }
         }
-        // Tasks created while restoration was in progress are also accounted for.
+
         for (attempt, task) in tasks where task.state != .completed {
             recovered[attempt] = task
         }
         tasks = recovered
+
         for index in records.indices {
             if records[index].status == .completed {
                 if localURL(episodeID: records[index].id) == nil {
                     records[index].status = .failed
                     records[index].localPath = nil
-                    records[index].error = "iOS удалил файл. Нажмите «Повторить», чтобы скачать его снова."
+                    records[index].error = "Система удалила файл. Нажмите «Повторить», чтобы скачать его снова."
                 }
             } else if records[index].status == .downloading,
                       records[index].attemptID.flatMap({ tasks[$0] }) == nil {
@@ -167,7 +199,9 @@ final class DownloadManager: NSObject, ObservableObject {
                 records[index].error = "Загрузка прервана. Нажмите «Повторить»."
             }
         }
+
         restored = true
+        runAutoCleanup()
         guard persist() else { return }
         drainQueue()
     }
@@ -181,7 +215,6 @@ final class DownloadManager: NSObject, ObservableObject {
     private func drainQueue() {
         guard restored else { return }
         while tasks.count < 2 {
-            // Explicit requests have priority over subscription prefetching.
             guard let index = records.firstIndex(where: { $0.status == .queued && !$0.automatic })
                     ?? records.firstIndex(where: { $0.status == .queued }) else { return }
             let record = records[index]
@@ -190,9 +223,11 @@ final class DownloadManager: NSObject, ObservableObject {
                 fail(index: index, message: "Ссылка выбранного качества недоступна.")
                 continue
             }
-            let asset = AVURLAsset(url: url, options: [
-                AVURLAssetAllowsCellularAccessKey: LibraryStore.shared.preferences.allowsCellular
-            ])
+            var assetOptions: [String: Any] = [:]
+            #if os(iOS)
+            assetOptions[AVURLAssetAllowsCellularAccessKey] = LibraryStore.shared.preferences.allowsCellular
+            #endif
+            let asset = AVURLAsset(url: url, options: assetOptions)
             let session = record.automatic ? automaticSession! : manualSession!
             let bitrate: Int
             switch quality {
@@ -200,10 +235,13 @@ final class DownloadManager: NSObject, ObservableObject {
             case .p720: bitrate = 2_500_000
             case .p1080: bitrate = 5_000_000
             }
-            guard let task = session.makeAssetDownloadTask(asset: asset,
-                assetTitle: "\(record.anime.title) — \(record.episode.title)", assetArtworkData: nil,
-                options: [AVAssetDownloadTaskMinimumRequiredMediaBitrateKey: bitrate]) else {
-                fail(index: index, message: "iOS не смог создать загрузку этого видео.")
+            guard let task = session.makeAssetDownloadTask(
+                asset: asset,
+                assetTitle: "\(record.anime.title) — \(record.episode.title)",
+                assetArtworkData: nil,
+                options: [AVAssetDownloadTaskMinimumRequiredMediaBitrateKey: bitrate]
+            ) else {
+                fail(index: index, message: "Не удалось создать загрузку этого видео.")
                 continue
             }
             let attempt = UUID().uuidString
@@ -214,6 +252,7 @@ final class DownloadManager: NSObject, ObservableObject {
             tasks[attempt] = task
             guard persist() else {
                 task.cancel()
+                tasks.removeValue(forKey: attempt)
                 records[index].status = .failed
                 records[index].error = "Не удалось сохранить очередь загрузок."
                 return
@@ -233,7 +272,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private func persist() -> Bool {
         do {
             try DiskStore.write(records, name: persistenceName)
-            try DiskStore.write(suppressedEpisodeIDs.sorted(), name: "download-suppressions.json")
+            try DiskStore.write(suppressedEpisodeIDs.sorted(), name: suppressionsName)
             return true
         } catch {
             errorMessage = "Не удалось сохранить загрузки: \(error.localizedDescription)"
@@ -241,20 +280,31 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
-    // System HLS assets live below these directories. Both canonicalization and
-    // a component boundary are required: a prefix match alone is insufficient.
-    private func relativeAssetPath(_ url: URL) -> String? {
+    // Strict canonical path containment: only system-managed HLS asset locations
+    // under the user's Library directory are ever accepted or deleted.
+    nonisolated private static var libraryRootPath: String {
+        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+    }
+
+    nonisolated static func relativeAssetPath(for url: URL, libraryRoot: String? = nil) -> String? {
         guard url.isFileURL else { return nil }
-        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-            .resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPath = libraryRoot ?? libraryRootPath
+        let normalizedRoot = URL(fileURLWithPath: rootPath, isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
         let path = url.resolvingSymlinksInPath().standardizedFileURL.path
-        guard path.hasPrefix(home + "/") else { return nil }
-        let relative = String(path.dropFirst(home.count + 1))
+        guard path.hasPrefix(normalizedRoot + "/") else { return nil }
+        let relative = String(path.dropFirst(normalizedRoot.count + 1))
         let components = relative.split(separator: "/")
-        guard components.count >= 3, components[0] == "Library" else { return nil }
-        let managed = components[1].hasPrefix("com.apple.UserManagedAssets")
+        guard components.count >= 2 else { return nil }
+        let managed = components[0].hasPrefix("com.apple.UserManagedAssets")
         let sessionCache = ["manual", "automatic"].contains {
-            relative.hasPrefix("Library/Caches/com.apple.nsurlsessiond/Downloads/app.anishelf.downloads.\($0)/")
+            relative.hasPrefix("Caches/com.apple.nsurlsessiond/Downloads/personal.anishelf.downloads.\($0)/")
+                || relative.hasPrefix("Caches/com.apple.nsurlsessiond/Downloads/app.anishelf.downloads.\($0)/")
         }
         guard managed || sessionCache else { return nil }
         return relative
@@ -262,30 +312,42 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func assetURL(relativePath: String) -> URL? {
         guard !relativePath.hasPrefix("/") else { return nil }
-        let candidate = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let candidate = URL(fileURLWithPath: Self.libraryRootPath, isDirectory: true)
             .appendingPathComponent(relativePath)
-        guard relativeAssetPath(candidate) == relativePath else { return nil }
+        guard Self.relativeAssetPath(for: candidate) == relativePath else { return nil }
         return candidate.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    private func excludeFromBackup(_ url: URL) {
+        var mutable = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutable.setResourceValues(values)
     }
 
     private func deleteAsset(relativePath: String?) {
         guard let relativePath, let url = assetURL(relativePath: relativePath) else { return }
         do {
-            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-        } catch { errorMessage = "Не удалось удалить видео: \(error.localizedDescription)" }
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+        } catch {
+            errorMessage = "Не удалось удалить видео: \(error.localizedDescription)"
+        }
     }
 
     private func downloadLocation(_ location: URL, task: AVAssetDownloadTask) {
         guard let attempt = task.taskDescription,
               let index = records.firstIndex(where: { $0.attemptID == attempt && $0.status == .downloading }) else {
-            deleteAsset(relativePath: relativeAssetPath(location))
+            deleteAsset(relativePath: Self.relativeAssetPath(for: location))
             return
         }
-        guard let relative = relativeAssetPath(location) else {
-            fail(index: index, message: "iOS вернул неподдерживаемый путь видео.")
+        guard let relative = Self.relativeAssetPath(for: location) else {
+            fail(index: index, message: "Система вернула неподдерживаемый путь видео.")
             task.cancel()
             return
         }
+        excludeFromBackup(location)
         records[index].pendingPath = relative
         _ = persist()
     }
@@ -302,6 +364,7 @@ final class DownloadManager: NSObject, ObservableObject {
         } else if let path = records[index].pendingPath,
                   let url = assetURL(relativePath: path),
                   FileManager.default.fileExists(atPath: url.path) {
+            excludeFromBackup(url)
             records[index].localPath = path
             records[index].pendingPath = nil
             records[index].status = .completed
@@ -321,28 +384,38 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
             let inner = underlying as NSError
-            if inner.domain == NSPOSIXErrorDomain && inner.code == 28 { return "На устройстве закончилось свободное место." }
+            if inner.domain == NSPOSIXErrorDomain && inner.code == 28 {
+                return "На устройстве закончилось свободное место."
+            }
         }
         return "Загрузка не завершена: \(error.localizedDescription)"
     }
 }
 
 extension DownloadManager: AVAssetDownloadDelegate {
-    // The session's serial main OperationQueue provides ordered callbacks. Do not
-    // hop through independent Tasks: completion must follow the location callback.
-    nonisolated func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask,
-                               willDownloadTo location: URL) {
+    nonisolated func urlSession(
+        _ session: URLSession,
+        assetDownloadTask: AVAssetDownloadTask,
+        willDownloadTo location: URL
+    ) {
         MainActor.assumeIsolated { downloadLocation(location, task: assetDownloadTask) }
     }
 
-    nonisolated func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask,
-                               didFinishDownloadingTo location: URL) {
+    nonisolated func urlSession(
+        _ session: URLSession,
+        assetDownloadTask: AVAssetDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
         MainActor.assumeIsolated { downloadLocation(location, task: assetDownloadTask) }
     }
 
-    nonisolated func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask,
-                               didLoad timeRange: CMTimeRange, totalTimeRangesLoaded: [NSValue],
-                               timeRangeExpectedToLoad: CMTimeRange) {
+    nonisolated func urlSession(
+        _ session: URLSession,
+        assetDownloadTask: AVAssetDownloadTask,
+        didLoad timeRange: CMTimeRange,
+        totalTimeRangesLoaded: [NSValue],
+        timeRangeExpectedToLoad: CMTimeRange
+    ) {
         MainActor.assumeIsolated {
             guard let attempt = assetDownloadTask.taskDescription,
                   let index = records.firstIndex(where: { $0.attemptID == attempt && $0.status == .downloading }) else { return }
