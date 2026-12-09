@@ -35,7 +35,10 @@ final class PlaybackController: NSObject, ObservableObject {
     @Published var quality: VideoQuality
     @Published var rate: Float = 1.0
     @Published var isOffline = false
+    @Published var isResolvingStream = false
     @Published var isPlaying = false
+    @Published var isItemReady = false
+    @Published var isSeeking = false
     @Published var isAspectFill = false
     @Published var isLandscapeLocked = false
     @Published var controlsVisible = true
@@ -44,6 +47,7 @@ final class PlaybackController: NSObject, ObservableObject {
 
     @Published var autoPlayCountdown: Int?
     @Published var seekFeedback: String?
+    @Published var skippedOpeningUndoTarget: Double?
     @Published var longPressScrub: LongPressScrubState?
     @Published var multiTapBubble: MultiTapBubbleState?
 
@@ -61,10 +65,13 @@ final class PlaybackController: NSObject, ObservableObject {
     private var generation = UUID()
     private var countdownTask: Task<Void, Never>?
     private var feedbackTask: Task<Void, Never>?
+    private var undoToastTask: Task<Void, Never>?
     private var autoHideControlsTask: Task<Void, Never>?
     private var reverseScrubTask: Task<Void, Never>?
     private var singleTapTask: Task<Void, Never>?
     private var multiTapResetTask: Task<Void, Never>?
+
+    private var previousObservedTime: Double?
 
     private var currentTapSide: PlayerSeekSide?
     private var currentTapCount = 0
@@ -85,9 +92,9 @@ final class PlaybackController: NSObject, ObservableObject {
     }
 
     var playableEpisodes: [Episode] {
-        anime.sortedEpisodes.filter {
+        LibraryStore.shared.resolvedDub(for: anime).sortedEpisodes.filter {
             DownloadManager.shared.localURL(episodeID: $0.id) != nil
-                || $0.streamURL(quality: quality) != nil
+                || $0.isStreamable
         }
     }
 
@@ -168,30 +175,70 @@ final class PlaybackController: NSObject, ObservableObject {
         cancelAutoPlayCountdown()
         stopLongPressScrub()
         detachObservers()
+        undoToastTask?.cancel()
+        skippedOpeningUndoTarget = nil
+        isItemReady = false
+        isSeeking = false
+        previousObservedTime = nil
         generation = UUID()
         let token = generation
 
         let local = DownloadManager.shared.localURL(episodeID: episode.id)
         isOffline = local != nil
-        guard let url = local ?? episode.streamURL(quality: quality) else {
+        if let url = local ?? episode.streamURL(quality: quality) {
+            isResolvingStream = false
+            beginPlayback(url: url, position: position, token: token)
+        } else if let kodikRef = episode.kodik {
+            isResolvingStream = true
+            let preferredQuality = quality
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    let resolved = try await KodikService.shared.resolveStream(
+                        for: kodikRef,
+                        preferredQuality: preferredQuality
+                    )
+                    guard token == self.generation else { return }
+                    self.isResolvingStream = false
+                    if self.episode.opening == nil, let op = resolved.opening {
+                        self.episode.opening = op
+                    }
+                    if self.episode.ending == nil, let ed = resolved.ending {
+                        self.episode.ending = ed
+                    }
+                    self.beginPlayback(url: resolved.url, position: position, token: token)
+                } catch {
+                    guard token == self.generation else { return }
+                    self.isResolvingStream = false
+                    self.error = error.localizedDescription
+                }
+            }
+        } else {
+            isResolvingStream = false
             error = "Для этой серии пока нет доступного видео."
-            return
         }
+    }
 
+    private func beginPlayback(url: URL, position: Double?, token: UUID) {
         let item = AVPlayerItem(url: url)
         player.replaceCurrentItem(with: item)
 
         let saved = LibraryStore.shared.progressFor(episode)
         let resume = position ?? (saved?.completed == true ? 0 : saved?.seconds ?? 0)
+        if resume.isFinite, resume > 0 {
+            previousObservedTime = resume
+        }
 
         itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self, token == self.generation else { return }
                 if item.status == .readyToPlay {
+                    self.isItemReady = true
                     let secs = item.duration.seconds
                     if secs.isFinite, secs > 0 { self.duration = secs }
                     self.updateNowPlayingInfo()
                 } else if item.status == .failed {
+                    self.isItemReady = false
                     self.error = item.error?.localizedDescription ?? "Не удалось открыть видео."
                 }
             }
@@ -215,7 +262,7 @@ final class PlaybackController: NSObject, ObservableObject {
         }
 
         if resume.isFinite, resume > 0 {
-            player.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
+            seek(resume)
         }
 
         timeObserver = player.addPeriodicTimeObserver(
@@ -224,19 +271,23 @@ final class PlaybackController: NSObject, ObservableObject {
         ) { [weak self] currentTime in
             Task { @MainActor in
                 guard let self, token == self.generation else { return }
-                let seconds = currentTime.seconds
-                if seconds.isFinite {
-                    self.time = max(0, seconds)
-                    if !self.isScrubbingTimeline {
-                        self.scrubPreviewTime = self.time
-                    }
-                    if self.longPressScrub == nil {
-                        self.evaluateIntervals()
-                    }
-                }
                 if let itemDuration = self.player.currentItem?.duration.seconds,
                    itemDuration.isFinite, itemDuration > 0 {
                     self.duration = itemDuration
+                }
+                let seconds = currentTime.seconds
+                if seconds.isFinite {
+                    let clamped = max(0, seconds)
+                    self.time = clamped
+                    if !self.isScrubbingTimeline {
+                        self.scrubPreviewTime = clamped
+                    }
+                    if self.longPressScrub == nil && !self.isScrubbingTimeline {
+                        self.evaluateIntervals(currentTime: clamped, token: token)
+                    }
+                    if !self.isSeeking && self.isItemReady {
+                        self.previousObservedTime = clamped
+                    }
                 }
                 if Date().timeIntervalSince(self.lastSaved) >= 5 {
                     self.save()
@@ -271,12 +322,15 @@ final class PlaybackController: NSObject, ObservableObject {
         scheduleControlsAutoHide()
     }
 
-    private func evaluateIntervals() {
+    private func evaluateIntervals(currentTime: Double, token: UUID) {
         let prefs = LibraryStore.shared.preferences
         let action = PlaybackIntervalEngine.evaluate(
-            time: time,
+            time: currentTime,
+            previousTime: previousObservedTime,
             duration: duration,
             episode: episode,
+            isItemReady: isItemReady,
+            isSeeking: isSeeking,
             autoSkipIntro: prefs.autoSkipIntro,
             autoSkipOutro: prefs.autoSkipOutro,
             alreadySkippedOpening: autoSkippedOpeningEpisodeID == episode.id,
@@ -286,14 +340,43 @@ final class PlaybackController: NSObject, ObservableObject {
         switch action {
         case .none:
             break
-        case .skipOpening(let target):
-            autoSkippedOpeningEpisodeID = episode.id
-            seek(target)
-            showFeedback("Опенинг пропущен")
+        case .skipOpening(let opStart, let target):
+            let currentEpisodeID = episode.id
+            seek(target) { [weak self] finished in
+                guard let self, finished, token == self.generation, self.episode.id == currentEpisodeID else { return }
+                self.autoSkippedOpeningEpisodeID = currentEpisodeID
+                self.showOpeningUndoToast(returnTo: opStart)
+            }
         case .finishAndAdvance:
             autoTriggeredEndingEpisodeID = episode.id
             handleEpisodeFinished()
         }
+    }
+
+    func showOpeningUndoToast(returnTo start: Double) {
+        undoToastTask?.cancel()
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            skippedOpeningUndoTarget = start
+        }
+        undoToastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4.5))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                self?.skippedOpeningUndoTarget = nil
+            }
+        }
+    }
+
+    func undoOpeningSkip() {
+        guard let target = skippedOpeningUndoTarget else { return }
+        undoToastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.2)) {
+            skippedOpeningUndoTarget = nil
+        }
+        // Keep autoSkippedOpeningEpisodeID set so this episode will not re-skip.
+        autoSkippedOpeningEpisodeID = episode.id
+        ShelfHaptics.impact(.light)
+        seek(target)
     }
 
     private func handleEpisodeFinished() {
@@ -542,21 +625,19 @@ final class PlaybackController: NSObject, ObservableObject {
 
     func playNext() {
         guard let next else { return }
-        cancelAutoPlayCountdown()
-        save()
-        episode = next
-        time = 0
-        duration = 0
-        autoSkippedOpeningEpisodeID = nil
-        autoTriggeredEndingEpisodeID = nil
-        start()
+        selectEpisode(next)
     }
 
     func playPrevious() {
         guard let previous else { return }
+        selectEpisode(previous)
+    }
+
+    func selectEpisode(_ target: Episode) {
+        guard target.id != episode.id else { return }
         cancelAutoPlayCountdown()
         save()
-        episode = previous
+        episode = target
         time = 0
         duration = 0
         autoSkippedOpeningEpisodeID = nil
@@ -572,12 +653,34 @@ final class PlaybackController: NSObject, ObservableObject {
         start(at: position.isFinite ? position : 0)
     }
 
-    func seek(_ seconds: Double) {
-        guard seconds.isFinite, seconds >= 0 else { return }
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    func seek(_ seconds: Double, completion: ((Bool) -> Void)? = nil) {
+        guard seconds.isFinite, seconds >= 0 else {
+            completion?(false)
+            return
+        }
+        let token = generation
+        isSeeking = true
         time = seconds
         scrubPreviewTime = seconds
-        updateNowPlayingElapsed()
+        previousObservedTime = seconds
+        player.seek(
+            to: CMTime(seconds: seconds, preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        ) { [weak self] finished in
+            Task { @MainActor in
+                guard let self, token == self.generation else {
+                    completion?(false)
+                    return
+                }
+                self.isSeeking = false
+                if finished {
+                    self.previousObservedTime = seconds
+                }
+                self.updateNowPlayingElapsed()
+                completion?(finished)
+            }
+        }
     }
 
     func skipActiveInterval() {
@@ -937,6 +1040,7 @@ struct PlayerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var playback: PlaybackController
+    @State private var showEpisodePicker = false
 
     private let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
@@ -1072,6 +1176,37 @@ struct PlayerView: View {
                 .transition(.scale(scale: 0.94).combined(with: .opacity))
             }
 
+            // Opening auto-skip undo toast ("Опенинг пропущен · Отменить").
+            if playback.skippedOpeningUndoTarget != nil {
+                VStack {
+                    HStack(spacing: 12) {
+                        Label("Опенинг пропущен", systemImage: "forward.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                        Button("Отменить") {
+                            playback.undoOpeningSkip()
+                        }
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(ShelfStyle.accent)
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .shelfGlass(.regular, in: Capsule())
+                    .padding(.top, playback.controlsVisible ? 64 : 18)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            // Resolving tokenized stream HUD (Kodik).
+            if playback.isResolvingStream {
+                ProgressView("Загружаем поток…")
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 14)
+                    .shelfGlass(.regular, in: Capsule())
+            }
+
             // Error overlay card.
             if let error = playback.error {
                 VStack(spacing: 16) {
@@ -1098,7 +1233,37 @@ struct PlayerView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         #endif
-        .onAppear { playback.start() }
+        .onAppear {
+            if ProcessInfo.processInfo.arguments.contains("-anishelf-demo-opskip") {
+                playback.start(at: 42.5)
+            } else {
+                playback.start()
+            }
+            if ProcessInfo.processInfo.arguments.contains("-anishelf-player-picker") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                    showEpisodePicker = true
+                }
+            }
+        }
+        .sheet(isPresented: $showEpisodePicker) {
+            EpisodePickerView(
+                anime: playback.anime,
+                currentEpisodeID: playback.episode.id,
+                isSheetMode: true,
+                onSelectEpisode: { selected in
+                    playback.selectEpisode(selected)
+                    showEpisodePicker = false
+                },
+                onDismiss: {
+                    showEpisodePicker = false
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            #if os(macOS)
+            .frame(minWidth: 520, minHeight: 540)
+            #endif
+        }
         .onDisappear { playback.stop() }
         .onReceive(NotificationCenter.default.publisher(for: .aniShelfDemoGestures)) { _ in
             Task { @MainActor in
@@ -1403,6 +1568,16 @@ struct PlayerView: View {
                     #endif
 
                     Spacer(minLength: 4)
+
+                    Button {
+                        ShelfHaptics.impact(.light)
+                        showEpisodePicker = true
+                    } label: {
+                        Label("Серии", systemImage: "list.bullet")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Выбор серии")
 
                     if playback.previous != nil {
                         Button {

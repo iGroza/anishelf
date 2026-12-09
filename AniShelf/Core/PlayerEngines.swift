@@ -9,53 +9,60 @@ enum PlaybackIntervalEngine {
 
     enum IntervalAction: Equatable {
         case none
-        case skipOpening(to: Double)
+        case skipOpening(from: Double, to: Double)
         case finishAndAdvance(reason: EndingReason)
     }
 
-    /// Returns a validated opening interval clamped against the episode duration (if known).
+    /// Maximum reasonable opening length (5 minutes) to guard against bad metadata.
+    static let maxReasonableOpeningDuration: Double = 300
+
+    /// Returns a validated opening interval clamped against the known episode duration.
     static func openingRange(for episode: Episode, duration: Double) -> ClosedRange<Double>? {
+        guard duration.isFinite, duration > 0, duration <= 86_400 else {
+            return nil
+        }
         guard let start = episode.opening?.start,
               let stop = episode.opening?.stop,
               start.isFinite, stop.isFinite,
-              start >= 0, stop > start, stop <= 86_400 else {
+              start >= 0, stop > start, stop <= 86_400,
+              start < duration else {
             return nil
         }
-        if duration.isFinite && duration > 0 {
-            guard start < duration else { return nil }
-            let clampedStop = min(stop, duration)
-            guard clampedStop > start else { return nil }
-            return start...clampedStop
+        let clampedStop = min(stop, duration)
+        let length = clampedStop - start
+        guard length >= 5, length <= maxReasonableOpeningDuration else {
+            return nil
         }
-        return start...stop
+        return start...clampedStop
     }
 
-    /// Returns the timestamp when the ending begins (either AniLiberty `ending.start`
+    /// Returns the timestamp when the ending begins (either AniLiberty/Kodik `ending.start`
     /// or a sensible fallback tail when the ending interval is missing/invalid).
     static func endingTriggerTime(
         for episode: Episode,
         duration: Double,
         fallbackTailSeconds: Double = 15
     ) -> Double? {
-        let hasKnownDuration = duration.isFinite && duration > 0 && duration <= 86_400
+        guard duration.isFinite, duration > 0, duration <= 86_400 else {
+            return nil
+        }
 
         if let start = episode.ending?.start,
-           start.isFinite, start >= 0, start <= 86_400 {
+           start.isFinite, start >= 0, start < duration, start <= 86_400 {
             let stopIsValid: Bool
             if let stop = episode.ending?.stop {
-                stopIsValid = stop.isFinite && stop > start && stop <= 86_400
-                    && (!hasKnownDuration || stop <= duration + 10)
+                stopIsValid = stop.isFinite && stop > start && stop <= duration + 10 && stop <= 86_400
             } else {
                 // AniLiberty frequently omits `ending.stop` (null) to mean "until end of episode".
                 stopIsValid = true
             }
-            if stopIsValid && (!hasKnownDuration || start < duration) {
+            if stopIsValid {
                 return start
             }
         }
 
         // Sensible fallback: only trigger on full-length episodes (>= 3 min) in the final N seconds.
-        if hasKnownDuration && duration >= 180 && fallbackTailSeconds > 0 && fallbackTailSeconds < duration {
+        if duration >= 180 && fallbackTailSeconds > 0 && fallbackTailSeconds < duration {
             return duration - fallbackTailSeconds
         }
         return nil
@@ -63,22 +70,44 @@ enum PlaybackIntervalEngine {
 
     static func evaluate(
         time: Double,
+        previousTime: Double?,
         duration: Double,
         episode: Episode,
+        isItemReady: Bool,
+        isSeeking: Bool,
         autoSkipIntro: Bool,
         autoSkipOutro: Bool,
         alreadySkippedOpening: Bool,
         alreadyTriggeredEnding: Bool,
         fallbackTailSeconds: Double = 15
     ) -> IntervalAction {
-        guard time.isFinite, time >= 0 else { return .none }
+        guard isItemReady, !isSeeking,
+              time.isFinite, time >= 0,
+              duration.isFinite, duration > 0 else {
+            return .none
+        }
 
         if autoSkipIntro,
            !alreadySkippedOpening,
            let range = openingRange(for: episode, duration: duration),
            time >= range.lowerBound,
            time < range.upperBound {
-            return .skipOpening(to: range.upperBound)
+            let start = range.lowerBound
+            let enteredNaturally: Bool
+            if start <= 1.0 {
+                // Opening starts at beginning of episode (0s..1s): only trigger near start,
+                // never if user resumed or scrubbed deep into the opening.
+                enteredNaturally = time <= 2.0 && (previousTime ?? 0) <= 2.0
+            } else if let prev = previousTime {
+                // Playback naturally crossed `start` from just before `start`.
+                enteredNaturally = prev < start && time >= start && (time - prev) <= 3.0
+            } else {
+                enteredNaturally = false
+            }
+
+            if enteredNaturally {
+                return .skipOpening(from: start, to: range.upperBound)
+            }
         }
 
         if autoSkipOutro,

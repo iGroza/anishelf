@@ -257,23 +257,29 @@ final class AniShelfTests: XCTestCase {
         let episodeWithOpening = try XCTUnwrap(anime.sortedEpisodes.first { $0.opening?.validRange != nil })
         let range = try XCTUnwrap(PlaybackIntervalEngine.openingRange(for: episodeWithOpening, duration: 1420))
 
-        // Inside opening -> skip
+        // Natural crossing into opening -> skip
         let action = PlaybackIntervalEngine.evaluate(
-            time: range.lowerBound + 2,
+            time: range.lowerBound + 0.4,
+            previousTime: range.lowerBound - 0.5,
             duration: 1420,
             episode: episodeWithOpening,
+            isItemReady: true,
+            isSeeking: false,
             autoSkipIntro: true,
             autoSkipOutro: true,
             alreadySkippedOpening: false,
             alreadyTriggeredEnding: false
         )
-        XCTAssertEqual(action, .skipOpening(to: range.upperBound))
+        XCTAssertEqual(action, .skipOpening(from: range.lowerBound, to: range.upperBound))
 
         // Already skipped -> no loop
         let second = PlaybackIntervalEngine.evaluate(
-            time: range.lowerBound + 2,
+            time: range.lowerBound + 0.4,
+            previousTime: range.lowerBound - 0.5,
             duration: 1420,
             episode: episodeWithOpening,
+            isItemReady: true,
+            isSeeking: false,
             autoSkipIntro: true,
             autoSkipOutro: true,
             alreadySkippedOpening: true,
@@ -283,15 +289,108 @@ final class AniShelfTests: XCTestCase {
 
         // Disabled in settings -> no skip
         let disabled = PlaybackIntervalEngine.evaluate(
-            time: range.lowerBound + 2,
+            time: range.lowerBound + 0.4,
+            previousTime: range.lowerBound - 0.5,
             duration: 1420,
             episode: episodeWithOpening,
+            isItemReady: true,
+            isSeeking: false,
             autoSkipIntro: false,
             autoSkipOutro: true,
             alreadySkippedOpening: false,
             alreadyTriggeredEnding: false
         )
         XCTAssertEqual(disabled, .none)
+    }
+
+    func testOpeningAutoSkipRootCauseGuards() {
+        let epNormal = Episode(
+            id: "op-normal", name: nil, ordinal: 1,
+            hls480: nil, hls720: "https://cache-rfn.libria.fun/v.m3u8", hls1080: nil,
+            opening: SkipInterval(start: 45, stop: 125), ending: nil, duration: 1500
+        )
+        let epStartZero = Episode(
+            id: "op-zero", name: nil, ordinal: 8,
+            hls480: nil, hls720: "https://cache-rfn.libria.fun/v.m3u8", hls1080: nil,
+            opening: SkipInterval(start: 0, stop: 95), ending: nil, duration: 1445
+        )
+        let epAbsurd = Episode(
+            id: "op-absurd", name: nil, ordinal: 9,
+            hls480: nil, hls720: "https://cache-rfn.libria.fun/v.m3u8", hls1080: nil,
+            opening: SkipInterval(start: 0, stop: 500), ending: nil, duration: 1445
+        )
+
+        // 1. Not-ready item must never skip (even when opening.start == 0)
+        XCTAssertEqual(
+            PlaybackIntervalEngine.evaluate(
+                time: 0.2, previousTime: nil, duration: 1445, episode: epStartZero,
+                isItemReady: false, isSeeking: false, autoSkipIntro: true, autoSkipOutro: true,
+                alreadySkippedOpening: false, alreadyTriggeredEnding: false
+            ),
+            .none
+        )
+
+        // 2. Ready item with opening at 0s skips cleanly at start
+        XCTAssertEqual(
+            PlaybackIntervalEngine.evaluate(
+                time: 0.5, previousTime: nil, duration: 1445, episode: epStartZero,
+                isItemReady: true, isSeeking: false, autoSkipIntro: true, autoSkipOutro: true,
+                alreadySkippedOpening: false, alreadyTriggeredEnding: false
+            ),
+            .skipOpening(from: 0, to: 95)
+        )
+
+        // 3. Seek in flight must not evaluate / double-skip
+        XCTAssertEqual(
+            PlaybackIntervalEngine.evaluate(
+                time: 45.2, previousTime: 44.5, duration: 1500, episode: epNormal,
+                isItemReady: true, isSeeking: true, autoSkipIntro: true, autoSkipOutro: true,
+                alreadySkippedOpening: false, alreadyTriggeredEnding: false
+            ),
+            .none
+        )
+
+        // 4. Resuming inside OP (e.g. t=60) must NOT re-skip
+        XCTAssertEqual(
+            PlaybackIntervalEngine.evaluate(
+                time: 60.5, previousTime: 60.0, duration: 1500, episode: epNormal,
+                isItemReady: true, isSeeking: false, autoSkipIntro: true, autoSkipOutro: true,
+                alreadySkippedOpening: false, alreadyTriggeredEnding: false
+            ),
+            .none
+        )
+
+        // 5. User scrubbing back from 130 -> 60 into OP must NOT re-skip
+        XCTAssertEqual(
+            PlaybackIntervalEngine.evaluate(
+                time: 60.0, previousTime: 130.0, duration: 1500, episode: epNormal,
+                isItemReady: true, isSeeking: false, autoSkipIntro: true, autoSkipOutro: true,
+                alreadySkippedOpening: false, alreadyTriggeredEnding: false
+            ),
+            .none
+        )
+
+        // 6. Absurdly long OP (> 300s) is rejected
+        XCTAssertNil(PlaybackIntervalEngine.openingRange(for: epAbsurd, duration: 1445))
+    }
+
+    func testDownloadStorageSizeAggregationAndRemoval() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("AniShelfStorageTest-\(UUID().uuidString)", isDirectory: true)
+        let movpkg = tempDir.appendingPathComponent("ep1.movpkg", isDirectory: true)
+        try fm.createDirectory(at: movpkg, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let chunk1 = movpkg.appendingPathComponent("seg1.ts")
+        let chunk2 = movpkg.appendingPathComponent("seg2.ts")
+        try Data(repeating: 0xAA, count: 64 * 1024).write(to: chunk1)
+        try Data(repeating: 0xBB, count: 32 * 1024).write(to: chunk2)
+
+        let bytes = DownloadStorageCalculator.sizeBytes(at: movpkg)
+        XCTAssertGreaterThanOrEqual(bytes, 96 * 1024)
+
+        try fm.removeItem(at: movpkg)
+        XCTAssertEqual(DownloadStorageCalculator.sizeBytes(at: movpkg), 0)
     }
 
     func testEndingDetectionExplicitAndFallbackAndInvalidEdgeCases() {
@@ -304,7 +403,8 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(PlaybackIntervalEngine.endingTriggerTime(for: epOpenEnded, duration: 1420), 1310)
         XCTAssertEqual(
             PlaybackIntervalEngine.evaluate(
-                time: 1312, duration: 1420, episode: epOpenEnded,
+                time: 1312, previousTime: 1311, duration: 1420, episode: epOpenEnded,
+                isItemReady: true, isSeeking: false,
                 autoSkipIntro: true, autoSkipOutro: true,
                 alreadySkippedOpening: false, alreadyTriggeredEnding: false
             ),
@@ -316,7 +416,8 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(PlaybackIntervalEngine.endingTriggerTime(for: epNoEnding, duration: 1420), 1405)
         XCTAssertEqual(
             PlaybackIntervalEngine.evaluate(
-                time: 1406, duration: 1420, episode: epNoEnding,
+                time: 1406, previousTime: 1405, duration: 1420, episode: epNoEnding,
+                isItemReady: true, isSeeking: false,
                 autoSkipIntro: true, autoSkipOutro: true,
                 alreadySkippedOpening: false, alreadyTriggeredEnding: false
             ),
@@ -357,6 +458,134 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(LongPressSpeedEngine.speed(forHorizontalDelta: 300), 4.0)
         XCTAssertEqual(LongPressSpeedEngine.speed(forHorizontalDelta: -45), 1.5)
         XCTAssertEqual(LongPressSpeedEngine.speed(forHorizontalDelta: -200), 1.25)
+    }
+
+    // MARK: - Round 3: Failed-Status Path Fix, Episode Picker Engine, Multi-Dub Model
+
+    func testDownloadPathContainmentAcceptsSignedDeviceBundleSubdirectory() {
+        let fakeLibrary = "/tmp/AniShelfTestContainer/Library"
+        let deviceBundlePath = URL(fileURLWithPath: "\(fakeLibrary)/Caches/com.apple.nsurlsessiond/Downloads/dev.agkirill.AniShelf/CFNetworkDownload_abc.movpkg")
+        let customBundlePath = URL(fileURLWithPath: "\(fakeLibrary)/Caches/com.apple.nsurlsessiond/Downloads/com.custom.AniShelf/asset.movpkg")
+        let foreignBundlePath = URL(fileURLWithPath: "\(fakeLibrary)/Caches/com.apple.nsurlsessiond/Downloads/com.other.App/asset.movpkg")
+
+        XCTAssertNotNil(DownloadManager.relativeAssetPath(for: deviceBundlePath, libraryRoot: fakeLibrary, bundleIdentifier: "dev.agkirill.AniShelf"))
+        XCTAssertNotNil(DownloadManager.relativeAssetPath(for: customBundlePath, libraryRoot: fakeLibrary, bundleIdentifier: "com.custom.AniShelf"))
+        XCTAssertNil(DownloadManager.relativeAssetPath(for: foreignBundlePath, libraryRoot: fakeLibrary, bundleIdentifier: "dev.igroza.AniShelf"))
+
+        // Real iPhone /var vs /private/var symlink mismatch during willDownloadTo (before .movpkg exists)
+        let privateRoot = "/private/var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555/Library"
+        let varAsset = URL(fileURLWithPath: "/var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555/Library/com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg")
+        XCTAssertEqual(
+            DownloadManager.relativeAssetPath(for: varAsset, libraryRoot: privateRoot, bundleIdentifier: "dev.agkirill.AniShelf"),
+            "com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg"
+        )
+    }
+
+    func testEpisodePickerRangesForLongAndMediumSeries() {
+        let longEpisodes = (1...1185).map { makeEpisode(id: "ep-\($0)", ordinal: Double($0)) }
+        let longBuckets = EpisodePickerEngine.rangeBuckets(for: longEpisodes)
+        XCTAssertEqual(longBuckets.count, 12)
+        XCTAssertEqual(longBuckets.first?.title, "1–100")
+        XCTAssertEqual(longBuckets[1].title, "101–200")
+        XCTAssertEqual(longBuckets.last?.title, "1101–1185")
+
+        let mediumEpisodes = (1...45).map { makeEpisode(id: "op-\($0)", ordinal: Double($0)) }
+        let mediumBuckets = EpisodePickerEngine.rangeBuckets(for: mediumEpisodes)
+        XCTAssertEqual(mediumBuckets.count, 2)
+        XCTAssertEqual(mediumBuckets.map(\.title), ["1–25", "26–45"])
+
+        let shortEpisodes = (1...12).map { makeEpisode(id: "s-\($0)", ordinal: Double($0)) }
+        XCTAssertTrue(EpisodePickerEngine.rangeBuckets(for: shortEpisodes).isEmpty)
+    }
+
+    func testEpisodePickerSearchJumpSortAndRecommendedTarget() {
+        var episodes = (1...1100).map { makeEpisode(id: "ep-\($0)", ordinal: Double($0)) }
+        episodes[1014].name = "Мугивара Луффи! Человек, который станет королём пиратов!"
+        let buckets = EpisodePickerEngine.rangeBuckets(for: episodes)
+
+        // Searching "1015" ignores active bucket (1-100) and finds ep 1015 across all 1100 episodes
+        let numResults = EpisodePickerEngine.filter(episodes: episodes, query: "1015", range: buckets.first, sort: .ascending)
+        XCTAssertEqual(numResults.first?.id, "ep-1015")
+
+        // Jump-to-number parses "1015" and "серия 1015"
+        XCTAssertEqual(EpisodePickerEngine.jumpTarget(in: episodes, query: "1015")?.id, "ep-1015")
+        XCTAssertEqual(EpisodePickerEngine.jumpTarget(in: episodes, query: "серия 1015")?.id, "ep-1015")
+
+        // Search by title substring
+        let titleResults = EpisodePickerEngine.filter(episodes: episodes, query: "королём пиратов", range: buckets.first, sort: .ascending)
+        XCTAssertEqual(titleResults.map(\.id), ["ep-1015"])
+
+        // Descending sort within bucket 1-100
+        let desc = EpisodePickerEngine.filter(episodes: episodes, query: "", range: buckets.first, sort: .descending)
+        XCTAssertEqual(desc.first?.id, "ep-100")
+        XCTAssertEqual(desc.last?.id, "ep-1")
+
+        // Recommended auto-scroll target: prefers current > in-progress > next unwatched
+        let now = Date()
+        let progress: [String: PlaybackProgress] = [
+            "ep-1": PlaybackProgress(seconds: 1400, duration: 1400, completed: true, completedAt: now, updatedAt: now),
+            "ep-2": PlaybackProgress(seconds: 500, duration: 1400, completed: false, updatedAt: now)
+        ]
+        XCTAssertEqual(EpisodePickerEngine.recommendedScrollTarget(in: episodes, currentEpisodeID: "ep-50", progress: progress), "ep-50")
+        XCTAssertEqual(EpisodePickerEngine.recommendedScrollTarget(in: episodes, currentEpisodeID: nil, progress: progress), "ep-2")
+    }
+
+    func testMultiDubModelSelectionAndFallback() {
+        let ep1 = makeEpisode(id: "al-1", ordinal: 1)
+        let sh1 = makeEpisode(id: "sh-1", ordinal: 1)
+        let sh2 = makeEpisode(id: "sh-2", ordinal: 2)
+
+        var anime = makeAnime(id: 10290, episodes: [ep1])
+        XCTAssertEqual(anime.availableDubs.count, 1)
+        XCTAssertEqual(anime.resolvedDub(preferredID: nil).title, "AniLibria")
+
+        anime.dubs = [
+            DubTrack(id: "aniliberty", title: "AniLibria", source: "AniLiberty", episodes: [ep1]),
+            DubTrack(id: "shachiburi", title: "Shachiburi", source: "Anime365", episodes: [sh1, sh2])
+        ]
+        XCTAssertEqual(anime.resolvedDub(preferredID: "shachiburi").title, "Shachiburi")
+        XCTAssertEqual(anime.resolvedDub(preferredID: "shachiburi").sortedEpisodes.count, 2)
+        XCTAssertEqual(anime.resolvedDub(preferredID: "unknown-id").title, "AniLibria")
+    }
+
+    func testKodikParsersAndURLAllowlist() {
+        let html = """
+        <div class="serial-translations-box"><select>
+          <option value="828" data-id="828" data-translation-type="voice" data-media-id="52881" data-media-hash="abc123" data-media-type="serial" data-title="Shachiburi" data-episode-count="1069-1180">Shachiburi (1069-1180 эп.)</option>
+          <option value="739" data-id="739" data-translation-type="voice" data-media-id="11111" data-media-hash="def456" data-media-type="serial" data-title="Animedia" data-episode-count="1-1122">Animedia (1-1122 эп.)</option>
+        </select></div>
+        """
+        let tracks = KodikService.parseTranslations(from: html, shikimoriID: 21)
+        XCTAssertEqual(tracks.count, 2)
+        XCTAssertEqual(tracks[0].title, "Shachiburi")
+        XCTAssertEqual(tracks[0].episodes.first?.ordinal, 1069)
+        XCTAssertEqual(tracks[0].episodes.last?.ordinal, 1180)
+        XCTAssertEqual(tracks[1].title, "Animedia")
+        XCTAssertEqual(tracks[1].episodes.count, 1122)
+
+        // Caesar + base64 URL decoding
+        let plain = "//cloud2.solodcdn.com/useruploads/abc/720.mp4:hls:manifest.m3u8"
+        let b64 = Data(plain.utf8).base64EncodedString()
+        // Rotate letters by 8 so shift 18 decodes it
+        let rotated = String(b64.unicodeScalars.map { s -> Character in
+            let v = s.value
+            if v >= 65 && v <= 90 { return Character(UnicodeScalar(((Int(v) - 65 + 8) % 26) + 65)!) }
+            if v >= 97 && v <= 122 { return Character(UnicodeScalar(((Int(v) - 97 + 8) % 26) + 97)!) }
+            return Character(s)
+        })
+        XCTAssertEqual(KodikService.decodeKodikURL(rotated), plain)
+
+        // Skip intervals parsing
+        let skips = KodikService.parseSkipIntervals(from: #"parseSkipButton("01:30-03:00,21:10-22:40")"#)
+        XCTAssertEqual(skips.count, 2)
+        XCTAssertEqual(skips[0].start, 90)
+        XCTAssertEqual(skips[0].stop, 180)
+
+        // Kodik hosts in URLPolicy
+        XCTAssertNotNil(URLPolicy.remote("https://kodik-api.com/get-player", kind: .api))
+        XCTAssertNotNil(URLPolicy.remote("https://kodikplayer.com/serial/52881/abc/720p", kind: .api))
+        XCTAssertNotNil(URLPolicy.remote("https://cloud2.solodcdn.com/useruploads/a/720.mp4:hls:manifest.m3u8", kind: .stream))
+        XCTAssertNotNil(URLPolicy.remote("https://cloud.kodik-storage.com/useruploads/a/720.mp4:hls:manifest.m3u8", kind: .stream))
     }
 
     private func loadFixture(_ name: String) throws -> Data {
