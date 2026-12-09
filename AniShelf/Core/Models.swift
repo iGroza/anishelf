@@ -261,8 +261,8 @@ struct Preferences: Codable, Equatable {
     var allowsCellular: Bool = true
     var lookAhead: Int = 50
     var autoPlayNext: Bool = true
-    var autoSkipIntro: Bool = false
-    var autoSkipOutro: Bool = false
+    var autoSkipIntro: Bool = true
+    var autoSkipOutro: Bool = true
     var autoCleanupWatched: Bool = false
 
     init(
@@ -270,8 +270,8 @@ struct Preferences: Codable, Equatable {
         allowsCellular: Bool = true,
         lookAhead: Int = 50,
         autoPlayNext: Bool = true,
-        autoSkipIntro: Bool = false,
-        autoSkipOutro: Bool = false,
+        autoSkipIntro: Bool = true,
+        autoSkipOutro: Bool = true,
         autoCleanupWatched: Bool = false
     ) {
         self.quality = quality
@@ -294,8 +294,8 @@ struct Preferences: Codable, Equatable {
         let rawLookAhead = (try? c.decode(Int.self, forKey: .lookAhead)) ?? 50
         lookAhead = min(max(rawLookAhead, 1), 200)
         autoPlayNext = (try? c.decode(Bool.self, forKey: .autoPlayNext)) ?? true
-        autoSkipIntro = (try? c.decode(Bool.self, forKey: .autoSkipIntro)) ?? false
-        autoSkipOutro = (try? c.decode(Bool.self, forKey: .autoSkipOutro)) ?? false
+        autoSkipIntro = (try? c.decode(Bool.self, forKey: .autoSkipIntro)) ?? true
+        autoSkipOutro = (try? c.decode(Bool.self, forKey: .autoSkipOutro)) ?? true
         autoCleanupWatched = (try? c.decode(Bool.self, forKey: .autoCleanupWatched)) ?? false
     }
 }

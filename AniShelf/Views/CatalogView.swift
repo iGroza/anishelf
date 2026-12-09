@@ -175,32 +175,37 @@ struct CatalogView: View {
     }
 
     private var filterBar: some View {
-        ShelfGlassContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                ForEach(CatalogSection.allCases) { item in
-                    let isSelected = (section == item)
-                    Button {
-                        guard section != item else { return }
-                        ShelfHaptics.impact(.light)
-                        withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
-                            section = item
+        ScrollView(.horizontal, showsIndicators: false) {
+            ShelfGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    ForEach(CatalogSection.allCases) { item in
+                        let isSelected = (section == item)
+                        Button {
+                            guard section != item else { return }
+                            ShelfHaptics.impact(.light)
+                            withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
+                                section = item
+                            }
+                        } label: {
+                            Label(item.rawValue, systemImage: item.symbol)
+                                .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(isSelected ? .white : .secondary)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .contentShape(Capsule())
                         }
-                    } label: {
-                        Label(item.rawValue, systemImage: item.symbol)
-                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? .white : .secondary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .contentShape(Capsule())
+                        .buttonStyle(.plain)
+                        .shelfGlass(
+                            isSelected ? .interactive(ShelfStyle.accent) : .interactive(nil),
+                            in: Capsule()
+                        )
+                        .shelfGlassID(item.rawValue, in: filterNamespace)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
-                    .shelfGlass(
-                        isSelected ? .interactive(ShelfStyle.accent) : .interactive(nil),
-                        in: Capsule()
-                    )
-                    .shelfGlassID(item.rawValue, in: filterNamespace)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
+                .padding(.vertical, 2)
             }
         }
     }

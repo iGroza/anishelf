@@ -8,8 +8,23 @@ import UIKit
 import AppKit
 #endif
 
+enum PlayerSeekSide: Equatable {
+    case left
+    case right
+}
+
+struct LongPressScrubState: Equatable {
+    var direction: PlayerSeekSide
+    var speed: Float
+}
+
+struct MultiTapBubbleState: Equatable {
+    var side: PlayerSeekSide
+    var totalSeconds: Int
+}
+
 @MainActor
-final class PlaybackController: ObservableObject {
+final class PlaybackController: NSObject, ObservableObject {
     let anime: Anime
     let player = AVPlayer()
 
@@ -21,9 +36,23 @@ final class PlaybackController: ObservableObject {
     @Published var rate: Float = 1.0
     @Published var isOffline = false
     @Published var isPlaying = false
+    @Published var isAspectFill = false
+    @Published var isLandscapeLocked = false
+    @Published var controlsVisible = true
+    @Published var isScrubbingTimeline = false
+    @Published var scrubPreviewTime: Double = 0
+
     @Published var autoPlayCountdown: Int?
     @Published var seekFeedback: String?
+    @Published var longPressScrub: LongPressScrubState?
+    @Published var multiTapBubble: MultiTapBubbleState?
 
+    @Published var isPiPSupported = false
+    @Published var isPiPPossible = false
+    @Published var isPiPActive = false
+
+    private var pipController: AVPictureInPictureController?
+    private var pipPossibleObservation: NSKeyValueObservation?
     private var timeObserver: Any?
     private var endedObserver: NSObjectProtocol?
     private var itemStatusObservation: NSKeyValueObservation?
@@ -32,16 +61,27 @@ final class PlaybackController: ObservableObject {
     private var generation = UUID()
     private var countdownTask: Task<Void, Never>?
     private var feedbackTask: Task<Void, Never>?
+    private var autoHideControlsTask: Task<Void, Never>?
+    private var reverseScrubTask: Task<Void, Never>?
+    private var singleTapTask: Task<Void, Never>?
+    private var multiTapResetTask: Task<Void, Never>?
+
+    private var currentTapSide: PlayerSeekSide?
+    private var currentTapCount = 0
+    private var wasPlayingBeforeLongPress = false
+
     private var autoSkippedOpeningEpisodeID: String?
-    private var autoSkippedEndingEpisodeID: String?
+    private var autoTriggeredEndingEpisodeID: String?
     private var remoteCommandTokens: [Any] = []
 
     init(selection: PlaybackSelection) {
         anime = selection.anime
         episode = selection.episode
         quality = LibraryStore.shared.preferences.quality
+        super.init()
         player.allowsExternalPlayback = true
         player.automaticallyWaitsToMinimizeStalling = true
+        isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported()
     }
 
     var playableEpisodes: [Episode] {
@@ -66,30 +106,67 @@ final class PlaybackController: ObservableObject {
     }
 
     var openingEnd: Double? {
-        guard let range = episode.opening?.validRange,
-              time >= range.start, time < range.stop else { return nil }
-        return range.stop
+        guard let range = PlaybackIntervalEngine.openingRange(for: episode, duration: duration),
+              time >= range.lowerBound, time < range.upperBound else { return nil }
+        return range.upperBound
     }
 
-    var endingEnd: Double? {
-        guard let range = episode.ending?.validRange,
-              time >= range.start, time < range.stop else { return nil }
-        return range.stop
+    var endingTrigger: Double? {
+        guard let trigger = PlaybackIntervalEngine.endingTriggerTime(for: episode, duration: duration),
+              time >= trigger else { return nil }
+        return trigger
     }
 
-    var activeSkipTarget: (label: String, target: Double)? {
+    var activeSkipTarget: (label: String, target: Double?, isEnding: Bool)? {
         if let end = openingEnd {
-            return ("Пропустить опенинг", end)
+            return ("Пропустить опенинг", end, false)
         }
-        if let end = endingEnd {
-            return ("Пропустить эндинг", end)
+        if endingTrigger != nil && next != nil {
+            return ("Следующая серия", nil, true)
         }
         return nil
     }
 
+    // MARK: - Picture in Picture
+
+    func attachPictureInPicture(to playerLayer: AVPlayerLayer) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            isPiPSupported = false
+            return
+        }
+        if pipController?.contentSource?.playerLayer === playerLayer { return }
+
+        let contentSource = AVPictureInPictureController.ContentSource(playerLayer: playerLayer)
+        let controller = AVPictureInPictureController(contentSource: contentSource)
+        controller.delegate = self
+        #if os(iOS)
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        #endif
+        pipPossibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] ctrl, _ in
+            Task { @MainActor in
+                self?.isPiPPossible = ctrl.isPictureInPicturePossible
+            }
+        }
+        pipController = controller
+        isPiPSupported = true
+        isPiPPossible = controller.isPictureInPicturePossible
+    }
+
+    func togglePictureInPicture() {
+        guard let pipController else { return }
+        if pipController.isPictureInPictureActive {
+            pipController.stopPictureInPicture()
+        } else if pipController.isPictureInPicturePossible {
+            pipController.startPictureInPicture()
+        }
+    }
+
+    // MARK: - Playback Lifecycle
+
     func start(at position: Double? = nil) {
         error = nil
         cancelAutoPlayCountdown()
+        stopLongPressScrub()
         detachObservers()
         generation = UUID()
         let token = generation
@@ -124,10 +201,15 @@ final class PlaybackController: ObservableObject {
             Task { @MainActor in
                 guard let self, token == self.generation else { return }
                 let playing = player.timeControlStatus == .playing
-                if self.isPlaying && !playing {
+                if self.isPlaying && !playing && self.longPressScrub == nil {
                     self.save()
                 }
                 self.isPlaying = playing
+                if playing {
+                    self.scheduleControlsAutoHide()
+                } else {
+                    self.autoHideControlsTask?.cancel()
+                }
                 self.updateNowPlayingInfo()
             }
         }
@@ -145,7 +227,12 @@ final class PlaybackController: ObservableObject {
                 let seconds = currentTime.seconds
                 if seconds.isFinite {
                     self.time = max(0, seconds)
-                    self.handleAutoSkipIfNeeded()
+                    if !self.isScrubbingTimeline {
+                        self.scrubPreviewTime = self.time
+                    }
+                    if self.longPressScrub == nil {
+                        self.evaluateIntervals()
+                    }
                 }
                 if let itemDuration = self.player.currentItem?.duration.seconds,
                    itemDuration.isFinite, itemDuration > 0 {
@@ -165,10 +252,7 @@ final class PlaybackController: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, token == self.generation else { return }
-                self.save(completed: true)
-                if LibraryStore.shared.preferences.autoPlayNext, self.next != nil {
-                    self.startAutoPlayCountdown()
-                }
+                self.handleEpisodeFinished()
             }
         }
 
@@ -184,32 +268,48 @@ final class PlaybackController: ObservableObject {
         configureRemoteCommands()
         updateNowPlayingInfo()
         player.playImmediately(atRate: rate)
+        scheduleControlsAutoHide()
     }
 
-    private func handleAutoSkipIfNeeded() {
+    private func evaluateIntervals() {
         let prefs = LibraryStore.shared.preferences
-        if prefs.autoSkipIntro,
-           autoSkippedOpeningEpisodeID != episode.id,
-           let end = openingEnd {
+        let action = PlaybackIntervalEngine.evaluate(
+            time: time,
+            duration: duration,
+            episode: episode,
+            autoSkipIntro: prefs.autoSkipIntro,
+            autoSkipOutro: prefs.autoSkipOutro,
+            alreadySkippedOpening: autoSkippedOpeningEpisodeID == episode.id,
+            alreadyTriggeredEnding: autoTriggeredEndingEpisodeID == episode.id
+        )
+
+        switch action {
+        case .none:
+            break
+        case .skipOpening(let target):
             autoSkippedOpeningEpisodeID = episode.id
-            seek(end)
+            seek(target)
             showFeedback("Опенинг пропущен")
-            return
+        case .finishAndAdvance:
+            autoTriggeredEndingEpisodeID = episode.id
+            handleEpisodeFinished()
         }
-        if prefs.autoSkipOutro,
-           autoSkippedEndingEpisodeID != episode.id,
-           let end = endingEnd {
-            autoSkippedEndingEpisodeID = episode.id
-            seek(end)
-            showFeedback("Эндинг пропущен")
+    }
+
+    private func handleEpisodeFinished() {
+        save(completed: true)
+        if LibraryStore.shared.preferences.autoPlayNext, next != nil {
+            if autoPlayCountdown == nil {
+                startAutoPlayCountdown()
+            }
         }
     }
 
     func startAutoPlayCountdown() {
         cancelAutoPlayCountdown()
-        autoPlayCountdown = 5
+        autoPlayCountdown = 4
         countdownTask = Task { [weak self] in
-            for remaining in stride(from: 5, through: 1, by: -1) {
+            for remaining in stride(from: 4, through: 1, by: -1) {
                 guard let self, !Task.isCancelled else { return }
                 self.autoPlayCountdown = remaining
                 try? await Task.sleep(for: .seconds(1))
@@ -224,6 +324,169 @@ final class PlaybackController: ObservableObject {
         countdownTask?.cancel()
         countdownTask = nil
         autoPlayCountdown = nil
+    }
+
+    // MARK: - Controls & Gestures
+
+    func toggleControlsVisibility() {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            controlsVisible.toggle()
+        }
+        if controlsVisible && isPlaying {
+            scheduleControlsAutoHide()
+        } else {
+            autoHideControlsTask?.cancel()
+        }
+    }
+
+    func scheduleControlsAutoHide() {
+        autoHideControlsTask?.cancel()
+        guard isPlaying, !isScrubbingTimeline else { return }
+        autoHideControlsTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3.5))
+            guard let self, !Task.isCancelled, self.isPlaying, !self.isScrubbingTimeline else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                self.controlsVisible = false
+            }
+        }
+    }
+
+    func handleTap(normalizedX: CGFloat) {
+        if normalizedX >= 0.36 && normalizedX <= 0.64 {
+            resetMultiTap()
+            toggleControlsVisibility()
+            return
+        }
+
+        let side: PlayerSeekSide = normalizedX < 0.36 ? .left : .right
+        if currentTapSide == side {
+            currentTapCount += 1
+        } else {
+            currentTapSide = side
+            currentTapCount = 1
+        }
+
+        singleTapTask?.cancel()
+        multiTapResetTask?.cancel()
+
+        if currentTapCount == 1 {
+            // Short window to distinguish single tap (toggle controls) from multi-tap seek.
+            singleTapTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(240))
+                guard let self, !Task.isCancelled else { return }
+                self.resetMultiTap()
+                self.toggleControlsVisibility()
+            }
+            return
+        }
+
+        // Consecutive taps >= 2: 10s, 15s, 20s, 25s...
+        let step = MultiTapSeekEngine.incrementalDelta(forTapCount: currentTapCount)
+        let total = MultiTapSeekEngine.totalSeconds(forTapCount: currentTapCount)
+        let signedDelta = side == .right ? Double(step) : -Double(step)
+
+        ShelfHaptics.impact(.light)
+        seekRelativeSilently(by: signedDelta)
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
+            multiTapBubble = MultiTapBubbleState(side: side, totalSeconds: total)
+        }
+
+        multiTapResetTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(550))
+            guard let self, !Task.isCancelled else { return }
+            self.resetMultiTap()
+        }
+    }
+
+    private func resetMultiTap() {
+        singleTapTask?.cancel()
+        singleTapTask = nil
+        multiTapResetTask?.cancel()
+        multiTapResetTask = nil
+        currentTapSide = nil
+        currentTapCount = 0
+        withAnimation(.easeOut(duration: 0.2)) {
+            multiTapBubble = nil
+        }
+    }
+
+    func beginLongPressScrub(normalizedX: CGFloat) {
+        let direction: PlayerSeekSide = normalizedX >= 0.5 ? .right : .left
+        wasPlayingBeforeLongPress = player.timeControlStatus == .playing
+        ShelfHaptics.impact(.medium)
+        updateLongPressScrub(direction: direction, horizontalDelta: 0)
+    }
+
+    func updateLongPressScrub(horizontalDelta dx: CGFloat) {
+        guard let current = longPressScrub else { return }
+        updateLongPressScrub(direction: current.direction, horizontalDelta: dx)
+    }
+
+    private func updateLongPressScrub(direction: PlayerSeekSide, horizontalDelta dx: CGFloat) {
+        let speed = LongPressSpeedEngine.speed(forHorizontalDelta: dx)
+        let previousSpeed = longPressScrub?.speed
+        if previousSpeed != nil && previousSpeed != speed {
+            ShelfHaptics.impact(.light)
+        }
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            longPressScrub = LongPressScrubState(direction: direction, speed: speed)
+        }
+
+        reverseScrubTask?.cancel()
+        reverseScrubTask = nil
+
+        if direction == .right {
+            player.playImmediately(atRate: speed)
+        } else {
+            if player.currentItem?.canPlayReverse == true {
+                player.rate = -speed
+            } else {
+                // HLS streams rarely support negative playback rates; use smooth timed seek scrubbing.
+                player.pause()
+                reverseScrubTask = Task { [weak self] in
+                    while !Task.isCancelled {
+                        guard let self else { return }
+                        let tickSeconds = Double(speed) * 0.24
+                        self.seekRelativeSilently(by: -tickSeconds)
+                        try? await Task.sleep(for: .milliseconds(120))
+                    }
+                }
+            }
+        }
+    }
+
+    func stopLongPressScrub() {
+        guard longPressScrub != nil else { return }
+        reverseScrubTask?.cancel()
+        reverseScrubTask = nil
+        withAnimation(.easeOut(duration: 0.18)) {
+            longPressScrub = nil
+        }
+        if wasPlayingBeforeLongPress {
+            player.playImmediately(atRate: rate)
+        } else {
+            player.pause()
+        }
+    }
+
+    func setAspectFill(_ fill: Bool) {
+        guard isAspectFill != fill else { return }
+        ShelfHaptics.impact(.light)
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            isAspectFill = fill
+        }
+        showFeedback(fill ? "На весь экран" : "По размеру")
+    }
+
+    func toggleLandscapeRotation() {
+        #if os(iOS)
+        isLandscapeLocked.toggle()
+        ShelfHaptics.impact(.light)
+        let target: UIInterfaceOrientationMask = isLandscapeLocked ? .landscape : .portrait
+        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+        }
+        #endif
     }
 
     func save(completed: Bool = false) {
@@ -246,17 +509,22 @@ final class PlaybackController: ObservableObject {
             save()
         } else {
             player.playImmediately(atRate: rate)
+            scheduleControlsAutoHide()
         }
     }
 
     func skip(by delta: Double) {
+        seekRelativeSilently(by: delta)
+        let sign = delta >= 0 ? "+" : "−"
+        showFeedback("\(sign)\(Int(abs(delta))) сек")
+    }
+
+    private func seekRelativeSilently(by delta: Double) {
         let current = player.currentTime().seconds
         let base = current.isFinite ? current : time
         let upper = duration > 0 ? duration : max(0, base + delta)
         let target = min(max(0, base + delta), upper)
         seek(target)
-        let sign = delta >= 0 ? "+" : "−"
-        showFeedback("\(sign)\(Int(abs(delta))) сек")
     }
 
     func adjustVolume(by delta: Float) {
@@ -279,6 +547,8 @@ final class PlaybackController: ObservableObject {
         episode = next
         time = 0
         duration = 0
+        autoSkippedOpeningEpisodeID = nil
+        autoTriggeredEndingEpisodeID = nil
         start()
     }
 
@@ -289,6 +559,8 @@ final class PlaybackController: ObservableObject {
         episode = previous
         time = 0
         duration = 0
+        autoSkippedOpeningEpisodeID = nil
+        autoTriggeredEndingEpisodeID = nil
         start()
     }
 
@@ -304,14 +576,20 @@ final class PlaybackController: ObservableObject {
         guard seconds.isFinite, seconds >= 0 else { return }
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         time = seconds
+        scrubPreviewTime = seconds
         updateNowPlayingElapsed()
     }
 
     func skipActiveInterval() {
         guard let skip = activeSkipTarget else { return }
         ShelfHaptics.impact(.medium)
-        seek(skip.target)
-        showFeedback(skip.label)
+        if skip.isEnding {
+            save(completed: true)
+            playNext()
+        } else if let target = skip.target {
+            seek(target)
+            showFeedback(skip.label)
+        }
     }
 
     func showFeedback(_ message: String) {
@@ -331,13 +609,18 @@ final class PlaybackController: ObservableObject {
     func stop() {
         save()
         cancelAutoPlayCountdown()
+        stopLongPressScrub()
+        resetMultiTap()
         feedbackTask?.cancel()
+        autoHideControlsTask?.cancel()
         generation = UUID()
-        player.pause()
-        detachObservers()
-        clearRemoteCommands()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        player.replaceCurrentItem(with: nil)
+        if !isPiPActive {
+            player.pause()
+            detachObservers()
+            clearRemoteCommands()
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            player.replaceCurrentItem(with: nil)
+        }
     }
 
     private func detachObservers() {
@@ -352,6 +635,8 @@ final class PlaybackController: ObservableObject {
         itemStatusObservation = nil
         rateObservation = nil
     }
+
+    // MARK: - Now Playing & Remote Commands
 
     private func configureRemoteCommands() {
         clearRemoteCommands()
@@ -466,51 +751,115 @@ final class PlaybackController: ObservableObject {
     }
 }
 
+extension PlaybackController: AVPictureInPictureControllerDelegate {
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        Task { @MainActor in self.isPiPActive = true }
+    }
+
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        Task { @MainActor in self.isPiPActive = false }
+    }
+
+    nonisolated func pictureInPictureController(
+        _ controller: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        Task { @MainActor in
+            self.isPiPActive = false
+            self.controlsVisible = true
+            completionHandler(true)
+        }
+    }
+}
+
+// MARK: - Custom AVPlayerLayer Surfaces (iOS + macOS)
+
 #if os(iOS)
-struct NativePlayer: UIViewControllerRepresentable {
-    let player: AVPlayer
-    let onDoubleTapSeek: (Double) -> Void
+private final class PlayerLayerUIView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+
+private struct PlayerLayerSurface: UIViewRepresentable {
+    let controller: PlaybackController
+    let isAspectFill: Bool
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onDoubleTapSeek: onDoubleTapSeek)
+        Coordinator(controller: controller)
     }
 
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
-        controller.player = player
-        controller.allowsPictureInPicturePlayback = true
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
-        controller.showsPlaybackControls = true
+    func makeUIView(context: Context) -> PlayerLayerUIView {
+        let view = PlayerLayerUIView()
+        view.backgroundColor = .black
+        view.playerLayer.player = controller.player
+        view.playerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
 
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-        doubleTap.cancelsTouchesInView = false
-        controller.view.addGestureRecognizer(doubleTap)
-        return controller
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
+
+        let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.28
+        longPress.allowableMovement = 24
+        view.addGestureRecognizer(longPress)
+
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
+        view.addGestureRecognizer(pinch)
+
+        Task { @MainActor in
+            controller.attachPictureInPicture(to: view.playerLayer)
+        }
+        return view
     }
 
-    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
-        context.coordinator.onDoubleTapSeek = onDoubleTapSeek
-        if controller.player !== player {
-            controller.player = player
+    func updateUIView(_ uiView: PlayerLayerUIView, context: Context) {
+        context.coordinator.controller = controller
+        if uiView.playerLayer.player !== controller.player {
+            uiView.playerLayer.player = controller.player
+        }
+        let targetGravity: AVLayerVideoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        if uiView.playerLayer.videoGravity != targetGravity {
+            uiView.playerLayer.videoGravity = targetGravity
         }
     }
 
+    @MainActor
     final class Coordinator: NSObject {
-        var onDoubleTapSeek: (Double) -> Void
+        var controller: PlaybackController
+        private var longPressStartX: CGFloat = 0
 
-        init(onDoubleTapSeek: @escaping (Double) -> Void) {
-            self.onDoubleTapSeek = onDoubleTapSeek
+        init(controller: PlaybackController) {
+            self.controller = controller
         }
 
-        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view, view.bounds.width > 0 else { return }
+            let x = gesture.location(in: view).x / view.bounds.width
+            controller.handleTap(normalizedX: x)
+        }
+
+        @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
             guard let view = gesture.view, view.bounds.width > 0 else { return }
             let location = gesture.location(in: view)
-            let ratio = location.x / view.bounds.width
-            if ratio < 0.38 {
-                onDoubleTapSeek(-10)
-            } else if ratio > 0.62 {
-                onDoubleTapSeek(10)
+            switch gesture.state {
+            case .began:
+                longPressStartX = location.x
+                controller.beginLongPressScrub(normalizedX: location.x / view.bounds.width)
+            case .changed:
+                controller.updateLongPressScrub(horizontalDelta: location.x - longPressStartX)
+            case .ended, .cancelled, .failed:
+                controller.stopLongPressScrub()
+            default:
+                break
+            }
+        }
+
+        @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+            guard gesture.state == .changed || gesture.state == .ended else { return }
+            if gesture.scale > 1.12 {
+                controller.setAspectFill(true)
+            } else if gesture.scale < 0.88 {
+                controller.setAspectFill(false)
             }
         }
     }
@@ -528,22 +877,46 @@ struct AirPlayRoutePicker: UIViewRepresentable {
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
 #elseif os(macOS)
-struct NativePlayer: NSViewRepresentable {
-    let player: AVPlayer
+private final class PlayerLayerNSView: NSView {
+    let playerLayer = AVPlayerLayer()
 
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
-        view.player = player
-        view.controlsStyle = .inline
-        view.showsFullScreenToggleButton = true
-        view.allowsPictureInPicturePlayback = true
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.addSublayer(playerLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.frame = bounds
+        CATransaction.commit()
+    }
+}
+
+private struct PlayerLayerSurface: NSViewRepresentable {
+    let controller: PlaybackController
+    let isAspectFill: Bool
+
+    func makeNSView(context: Context) -> PlayerLayerNSView {
+        let view = PlayerLayerNSView()
+        view.playerLayer.player = controller.player
+        view.playerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        Task { @MainActor in
+            controller.attachPictureInPicture(to: view.playerLayer)
+        }
         return view
     }
 
-    func updateNSView(_ nsView: AVPlayerView, context: Context) {
-        if nsView.player !== player {
-            nsView.player = player
+    func updateNSView(_ nsView: PlayerLayerNSView, context: Context) {
+        if nsView.playerLayer.player !== controller.player {
+            nsView.playerLayer.player = controller.player
         }
+        nsView.playerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
     }
 }
 
@@ -558,6 +931,8 @@ struct AirPlayRoutePicker: NSViewRepresentable {
 }
 #endif
 
+// MARK: - PlayerView
+
 struct PlayerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -570,16 +945,187 @@ struct PlayerView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            topBar
-            playerStage
-            bottomControls
+        ZStack {
+            // Edge-to-edge video surface extending behind Dynamic Island / safe areas.
+            PlayerLayerSurface(controller: playback, isAspectFill: playback.isAspectFill)
+                .ignoresSafeArea()
+                #if os(macOS)
+                .onTapGesture { playback.toggleControlsVisibility() }
+                #endif
+
+            // Multi-tap seek bubbles (left / right).
+            if let bubble = playback.multiTapBubble {
+                HStack {
+                    if bubble.side == .left {
+                        multiTapBubbleView(bubble)
+                            .padding(.leading, 34)
+                        Spacer()
+                    } else {
+                        Spacer()
+                        multiTapBubbleView(bubble)
+                            .padding(.trailing, 34)
+                    }
+                }
+                .allowsHitTesting(false)
+                .transition(.scale(scale: 0.88).combined(with: .opacity))
+            }
+
+            // Center feedback HUD (aspect fill, OP skipped, volume, etc.).
+            if let feedback = playback.seekFeedback, playback.longPressScrub == nil {
+                Text(feedback)
+                    .font(.headline.monospacedDigit())
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .shelfGlass(.regular, in: Capsule())
+                    .allowsHitTesting(false)
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+
+            // Long-press speed HUD (top center).
+            if let scrub = playback.longPressScrub {
+                VStack {
+                    VStack(spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: scrub.direction == .right ? "forward.fill" : "backward.fill")
+                                .foregroundStyle(ShelfStyle.accent)
+                            Text("\(scrub.speed.formatted(.number.precision(.fractionLength(0...2))))×")
+                                .font(.headline.monospacedDigit().bold())
+                        }
+                        Text("← медленнее · быстрее →")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
+                    .padding(.top, 16)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            // Floating Liquid Glass controls overlay.
+            if playback.controlsVisible && playback.longPressScrub == nil {
+                VStack {
+                    topBar
+                    Spacer()
+                    centerTransport
+                    Spacer()
+                    bottomControls
+                }
+                .padding(.vertical, 10)
+                .transition(.opacity)
+            }
+
+            // Skip opening / next episode pill (visible even when controls are hidden).
+            if let skip = playback.activeSkipTarget, playback.autoPlayCountdown == nil {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            playback.skipActiveInterval()
+                        } label: {
+                            Label(skip.label, systemImage: "forward.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 11)
+                        }
+                        .buttonStyle(.plain)
+                        .shelfGlass(.interactive(ShelfStyle.accent), in: Capsule())
+                        .padding(.trailing, 20)
+                        .padding(.bottom, playback.controlsVisible ? 112 : 28)
+                    }
+                }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+
+            // Zero-tap next-episode countdown card.
+            if let remaining = playback.autoPlayCountdown, let nextEpisode = playback.next {
+                VStack(spacing: 14) {
+                    Text("Следующая серия через \(remaining)…")
+                        .font(.headline)
+                    Text(nextEpisode.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    ShelfGlassContainer(spacing: 12) {
+                        HStack(spacing: 12) {
+                            Button("Отмена") {
+                                playback.cancelAutoPlayCountdown()
+                            }
+                            .shelfGlassButton()
+
+                            Button("Смотреть сейчас") {
+                                playback.playNext()
+                            }
+                            .shelfGlassButton(prominent: true)
+                            .tint(ShelfStyle.accent)
+                            .foregroundStyle(ShelfStyle.background)
+                        }
+                    }
+                }
+                .padding(24)
+                .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .padding()
+                .transition(.scale(scale: 0.94).combined(with: .opacity))
+            }
+
+            // Error overlay card.
+            if let error = playback.error {
+                VStack(spacing: 16) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title)
+                        .foregroundStyle(.orange)
+                    Text(error)
+                        .multilineTextAlignment(.center)
+                    Button("Повторить") {
+                        playback.start(at: playback.time)
+                    }
+                    .shelfGlassButton(prominent: true)
+                    .tint(ShelfStyle.accent)
+                    .foregroundStyle(ShelfStyle.background)
+                }
+                .padding(28)
+                .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .padding()
+            }
         }
-        .padding(.vertical, 8)
         .background(Color.black.ignoresSafeArea())
         .foregroundStyle(.white)
+        #if os(iOS)
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        #endif
         .onAppear { playback.start() }
         .onDisappear { playback.stop() }
+        .onReceive(NotificationCenter.default.publisher(for: .aniShelfDemoGestures)) { _ in
+            Task { @MainActor in
+                // 1. Multi-tap seek right: 10s -> 15s -> 20s
+                playback.handleTap(normalizedX: 0.85)
+                try? await Task.sleep(for: .milliseconds(120))
+                playback.handleTap(normalizedX: 0.85)
+                try? await Task.sleep(for: .milliseconds(220))
+                playback.handleTap(normalizedX: 0.85)
+                try? await Task.sleep(for: .milliseconds(220))
+                playback.handleTap(normalizedX: 0.85)
+                try? await Task.sleep(for: .seconds(1.5))
+
+                // 2. Long-press fast playback + horizontal drag 2.0x -> 2.5x -> 3.0x
+                playback.beginLongPressScrub(normalizedX: 0.8)
+                try? await Task.sleep(for: .milliseconds(850))
+                playback.updateLongPressScrub(horizontalDelta: 50)
+                try? await Task.sleep(for: .milliseconds(850))
+                playback.updateLongPressScrub(horizontalDelta: 95)
+                try? await Task.sleep(for: .milliseconds(900))
+                playback.stopLongPressScrub()
+                try? await Task.sleep(for: .milliseconds(900))
+
+                // 3. Edge-to-edge fullscreen aspect fill under Dynamic Island
+                playback.setAspectFill(true)
+            }
+        }
         .onChange(of: scenePhase) { _, value in
             if value != .active { playback.save() }
         }
@@ -609,6 +1155,10 @@ struct PlayerView: View {
             dismiss()
             return .handled
         }
+        .onKeyPress(characters: CharacterSet(charactersIn: "fF")) { _ in
+            playback.setAspectFill(!playback.isAspectFill)
+            return .handled
+        }
         .onKeyPress(characters: CharacterSet(charactersIn: "sS")) { _ in
             if playback.activeSkipTarget != nil {
                 playback.skipActiveInterval()
@@ -631,6 +1181,21 @@ struct PlayerView: View {
             return .ignored
         }
         #endif
+    }
+
+    private func multiTapBubbleView(_ bubble: MultiTapBubbleState) -> some View {
+        let sign = bubble.side == .right ? "+" : "−"
+        let icon = bubble.side == .right ? "goforward" : "gobackward"
+        return HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(ShelfStyle.accent)
+            Text("\(sign)\(bubble.totalSeconds) сек")
+                .font(.headline.monospacedDigit().bold())
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .shelfGlass(.regular, in: Capsule())
     }
 
     private var topBar: some View {
@@ -669,6 +1234,21 @@ struct PlayerView: View {
                 .padding(.vertical, 8)
                 .shelfGlass(.regular, in: Capsule())
 
+                if playback.isPiPSupported {
+                    Button {
+                        ShelfHaptics.impact(.light)
+                        playback.togglePictureInPicture()
+                    } label: {
+                        Image(systemName: playback.isPiPActive ? "pip.exit" : "pip.enter")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 38, height: 38)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!playback.isPiPPossible && !playback.isPiPActive)
+                    .shelfGlass(.interactive(nil), in: Circle())
+                    .accessibilityLabel("Картинка в картинке")
+                }
+
                 AirPlayRoutePicker()
                     .frame(width: 38, height: 38)
                     .shelfGlass(.interactive(nil), in: Circle())
@@ -678,197 +1258,192 @@ struct PlayerView: View {
         .padding(.horizontal, 14)
     }
 
-    private var playerStage: some View {
-        ZStack {
-            #if os(iOS)
-            NativePlayer(player: playback.player) { delta in
-                ShelfHaptics.impact(.light)
-                playback.skip(by: delta)
-            }
-            #else
-            NativePlayer(player: playback.player)
-            #endif
-
-            if let feedback = playback.seekFeedback {
-                Text(feedback)
-                    .font(.headline.monospacedDigit())
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .shelfGlass(.regular, in: Capsule())
-                    .transition(.scale(scale: 0.92).combined(with: .opacity))
-            }
-
-            if let skip = playback.activeSkipTarget {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        Button {
-                            playback.skipActiveInterval()
-                        } label: {
-                            Label(skip.label, systemImage: "forward.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 11)
-                        }
-                        .buttonStyle(.plain)
-                        .shelfGlass(.interactive(ShelfStyle.accent), in: Capsule())
-                        .padding(20)
-                    }
-                }
-                .transition(.move(edge: .trailing).combined(with: .opacity))
-            }
-
-            if let remaining = playback.autoPlayCountdown, let nextEpisode = playback.next {
-                VStack(spacing: 14) {
-                    Text("Следующая серия через \(remaining)…")
-                        .font(.headline)
-                    Text(nextEpisode.title)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    ShelfGlassContainer(spacing: 12) {
-                        HStack(spacing: 12) {
-                            Button("Отмена") {
-                                playback.cancelAutoPlayCountdown()
-                            }
-                            .shelfGlassButton()
-
-                            Button("Смотреть сейчас") {
-                                playback.playNext()
-                            }
-                            .shelfGlassButton(prominent: true)
-                            .tint(ShelfStyle.accent)
-                            .foregroundStyle(ShelfStyle.background)
-                        }
-                    }
-                }
-                .padding(24)
-                .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                .padding()
-                .transition(.scale(scale: 0.94).combined(with: .opacity))
-            }
-
-            if let error = playback.error {
-                VStack(spacing: 16) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.title)
-                        .foregroundStyle(.orange)
-                    Text(error)
-                        .multilineTextAlignment(.center)
-                    Button("Повторить") {
-                        playback.start(at: playback.time)
-                    }
-                    .shelfGlassButton(prominent: true)
-                    .tint(ShelfStyle.accent)
-                    .foregroundStyle(ShelfStyle.background)
-                }
-                .padding(28)
-                .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                .padding()
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var bottomControls: some View {
-        ShelfGlassContainer(spacing: 10) {
-            HStack(spacing: 16) {
-                Menu {
-                    ForEach(rates, id: \.self) { rate in
-                        Button {
-                            playback.setPlaybackRate(rate)
-                        } label: {
-                            if rate == playback.rate {
-                                Label("\(rate.formatted())×", systemImage: "checkmark")
-                            } else {
-                                Text("\(rate.formatted())×")
-                            }
-                        }
-                    }
-                } label: {
-                    Text("\(playback.rate.formatted())×")
-                        .font(.subheadline.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.white)
-                }
-                .accessibilityLabel("Скорость воспроизведения")
-
-                let qualities = playback.episode.availableQualities.isEmpty
-                    ? VideoQuality.allCases
-                    : playback.episode.availableQualities
-                Menu {
-                    ForEach(qualities) { quality in
-                        Button {
-                            playback.changeQuality(quality)
-                        } label: {
-                            if quality == playback.quality {
-                                Label(quality.title, systemImage: "checkmark")
-                            } else {
-                                Text(quality.title)
-                            }
-                        }
-                    }
-                } label: {
-                    Text(playback.quality.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(playback.isOffline ? Color.white.opacity(0.45) : Color.white)
-                }
-                .disabled(playback.isOffline)
-                .accessibilityLabel("Качество видео")
-
-                Divider()
-                    .frame(height: 18)
-                    .overlay(Color.white.opacity(0.2))
-
+    private var centerTransport: some View {
+        ShelfGlassContainer(spacing: 22) {
+            HStack(spacing: 22) {
                 Button {
                     ShelfHaptics.impact(.light)
                     playback.skip(by: -10)
                 } label: {
                     Image(systemName: "gobackward.10")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.title3.weight(.semibold))
+                        .frame(width: 48, height: 48)
                 }
                 .buttonStyle(.plain)
+                .shelfGlass(.interactive(nil), in: Circle())
                 .accessibilityLabel("Назад на 10 секунд")
+
+                Button {
+                    ShelfHaptics.impact(.medium)
+                    playback.togglePlayPause()
+                } label: {
+                    Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.title.weight(.bold))
+                        .frame(width: 66, height: 66)
+                }
+                .buttonStyle(.plain)
+                .shelfGlass(.interactive(ShelfStyle.accent), in: Circle())
+                .accessibilityLabel(playback.isPlaying ? "Пауза" : "Воспроизвести")
 
                 Button {
                     ShelfHaptics.impact(.light)
                     playback.skip(by: 10)
                 } label: {
                     Image(systemName: "goforward.10")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.title3.weight(.semibold))
+                        .frame(width: 48, height: 48)
                 }
                 .buttonStyle(.plain)
+                .shelfGlass(.interactive(nil), in: Circle())
                 .accessibilityLabel("Вперёд на 10 секунд")
-
-                Spacer(minLength: 4)
-
-                if playback.previous != nil {
-                    Button {
-                        ShelfHaptics.impact(.light)
-                        playback.playPrevious()
-                    } label: {
-                        Image(systemName: "backward.end.fill")
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Предыдущая серия")
-                }
-
-                if playback.next != nil {
-                    Button {
-                        ShelfHaptics.impact(.light)
-                        playback.playNext()
-                    } label: {
-                        Image(systemName: "forward.end.fill")
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Следующая серия")
-                }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
+        }
+    }
+
+    private var bottomControls: some View {
+        VStack(spacing: 10) {
+            // Interactive timeline scrubber inside Liquid Glass capsule.
+            HStack(spacing: 10) {
+                Text(formatTime(playback.isScrubbingTimeline ? playback.scrubPreviewTime : playback.time))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.9))
+
+                Slider(
+                    value: Binding(
+                        get: { playback.isScrubbingTimeline ? playback.scrubPreviewTime : playback.time },
+                        set: { playback.scrubPreviewTime = $0 }
+                    ),
+                    in: 0...max(playback.duration, 1),
+                    onEditingChanged: { editing in
+                        playback.isScrubbingTimeline = editing
+                        if editing {
+                            playback.controlsVisible = true
+                        } else {
+                            playback.seek(playback.scrubPreviewTime)
+                            playback.scheduleControlsAutoHide()
+                        }
+                    }
+                )
+                .tint(ShelfStyle.accent)
+                .accessibilityLabel("Позиция воспроизведения")
+
+                Text(formatTime(playback.duration))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
             .shelfGlass(.regular, in: Capsule())
+
+            // Control capsule: speed, quality, aspect fill, rotation, prev/next.
+            ShelfGlassContainer(spacing: 12) {
+                HStack(spacing: 16) {
+                    Menu {
+                        ForEach(rates, id: \.self) { rate in
+                            Button {
+                                playback.setPlaybackRate(rate)
+                            } label: {
+                                if rate == playback.rate {
+                                    Label("\(rate.formatted())×", systemImage: "checkmark")
+                                } else {
+                                    Text("\(rate.formatted())×")
+                                }
+                            }
+                        }
+                    } label: {
+                        Text("\(playback.rate.formatted())×")
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .accessibilityLabel("Скорость воспроизведения")
+
+                    let qualities = playback.episode.availableQualities.isEmpty
+                        ? VideoQuality.allCases
+                        : playback.episode.availableQualities
+                    Menu {
+                        ForEach(qualities) { quality in
+                            Button {
+                                playback.changeQuality(quality)
+                            } label: {
+                                if quality == playback.quality {
+                                    Label(quality.title, systemImage: "checkmark")
+                                } else {
+                                    Text(quality.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(playback.quality.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(playback.isOffline ? Color.white.opacity(0.45) : Color.white)
+                    }
+                    .disabled(playback.isOffline)
+                    .accessibilityLabel("Качество видео")
+
+                    Button {
+                        playback.setAspectFill(!playback.isAspectFill)
+                    } label: {
+                        Image(systemName: playback.isAspectFill
+                              ? "arrow.down.right.and.arrow.up.left"
+                              : "arrow.up.left.and.arrow.down.right")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(playback.isAspectFill ? "По размеру экрана" : "Заполнить экран")
+
+                    #if os(iOS)
+                    Button {
+                        playback.toggleLandscapeRotation()
+                    } label: {
+                        Image(systemName: "rectangle.portrait.rotate")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Повернуть экран")
+                    #endif
+
+                    Spacer(minLength: 4)
+
+                    if playback.previous != nil {
+                        Button {
+                            ShelfHaptics.impact(.light)
+                            playback.playPrevious()
+                        } label: {
+                            Image(systemName: "backward.end.fill")
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Предыдущая серия")
+                    }
+
+                    if playback.next != nil {
+                        Button {
+                            ShelfHaptics.impact(.light)
+                            playback.playNext()
+                        } label: {
+                            Image(systemName: "forward.end.fill")
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Следующая серия")
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 11)
+                .shelfGlass(.regular, in: Capsule())
+            }
         }
         .padding(.horizontal, 14)
         .tint(ShelfStyle.accent)
+    }
+
+    private func formatTime(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
     }
 }

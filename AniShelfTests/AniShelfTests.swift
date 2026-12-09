@@ -243,6 +243,122 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(badEpisode.title, "Серия ?")
     }
 
+    // MARK: - Player Opening Skip, Ending Detection, Multi-Tap & Long-Press Engines
+
+    func testPreferencesAutoSkipIntroAndOutroDefaultOn() {
+        let prefs = Preferences()
+        XCTAssertTrue(prefs.autoSkipIntro)
+        XCTAssertTrue(prefs.autoSkipOutro)
+    }
+
+    func testOpeningSkipOnDetailFixtureAndGuards() throws {
+        let data = try loadFixture("detail-fixture")
+        let anime = try AnimeAPI.decode(Anime.self, from: data)
+        let episodeWithOpening = try XCTUnwrap(anime.sortedEpisodes.first { $0.opening?.validRange != nil })
+        let range = try XCTUnwrap(PlaybackIntervalEngine.openingRange(for: episodeWithOpening, duration: 1420))
+
+        // Inside opening -> skip
+        let action = PlaybackIntervalEngine.evaluate(
+            time: range.lowerBound + 2,
+            duration: 1420,
+            episode: episodeWithOpening,
+            autoSkipIntro: true,
+            autoSkipOutro: true,
+            alreadySkippedOpening: false,
+            alreadyTriggeredEnding: false
+        )
+        XCTAssertEqual(action, .skipOpening(to: range.upperBound))
+
+        // Already skipped -> no loop
+        let second = PlaybackIntervalEngine.evaluate(
+            time: range.lowerBound + 2,
+            duration: 1420,
+            episode: episodeWithOpening,
+            autoSkipIntro: true,
+            autoSkipOutro: true,
+            alreadySkippedOpening: true,
+            alreadyTriggeredEnding: false
+        )
+        XCTAssertEqual(second, .none)
+
+        // Disabled in settings -> no skip
+        let disabled = PlaybackIntervalEngine.evaluate(
+            time: range.lowerBound + 2,
+            duration: 1420,
+            episode: episodeWithOpening,
+            autoSkipIntro: false,
+            autoSkipOutro: true,
+            alreadySkippedOpening: false,
+            alreadyTriggeredEnding: false
+        )
+        XCTAssertEqual(disabled, .none)
+    }
+
+    func testEndingDetectionExplicitAndFallbackAndInvalidEdgeCases() {
+        // 1. Explicit ending.start with null stop (common in AniLiberty)
+        let epOpenEnded = Episode(
+            id: "ep-ending-open", name: nil, ordinal: 1,
+            hls480: nil, hls720: "https://cache-rfn.libria.fun/v.m3u8", hls1080: nil,
+            opening: nil, ending: SkipInterval(start: 1310, stop: nil), duration: 1420
+        )
+        XCTAssertEqual(PlaybackIntervalEngine.endingTriggerTime(for: epOpenEnded, duration: 1420), 1310)
+        XCTAssertEqual(
+            PlaybackIntervalEngine.evaluate(
+                time: 1312, duration: 1420, episode: epOpenEnded,
+                autoSkipIntro: true, autoSkipOutro: true,
+                alreadySkippedOpening: false, alreadyTriggeredEnding: false
+            ),
+            .finishAndAdvance(reason: .endingInterval)
+        )
+
+        // 2. Missing ending -> sensible fallback tail (last 15s) for full episodes
+        let epNoEnding = makeEpisode(id: "ep-no-ending", ordinal: 2, duration: 1420)
+        XCTAssertEqual(PlaybackIntervalEngine.endingTriggerTime(for: epNoEnding, duration: 1420), 1405)
+        XCTAssertEqual(
+            PlaybackIntervalEngine.evaluate(
+                time: 1406, duration: 1420, episode: epNoEnding,
+                autoSkipIntro: true, autoSkipOutro: true,
+                alreadySkippedOpening: false, alreadyTriggeredEnding: false
+            ),
+            .finishAndAdvance(reason: .fallbackTail)
+        )
+
+        // 3. Invalid intervals (start >= stop, beyond duration, negative) safely rejected
+        let epBad = Episode(
+            id: "ep-bad", name: nil, ordinal: 3,
+            hls480: nil, hls720: "https://cache-rfn.libria.fun/v.m3u8", hls1080: nil,
+            opening: SkipInterval(start: 300, stop: 200),
+            ending: SkipInterval(start: 2000, stop: 2100),
+            duration: 1420
+        )
+        XCTAssertNil(PlaybackIntervalEngine.openingRange(for: epBad, duration: 1420))
+        // Falls back cleanly to last 15s since ending.start (2000) is beyond duration (1420)
+        XCTAssertEqual(PlaybackIntervalEngine.endingTriggerTime(for: epBad, duration: 1420), 1405)
+
+        // Short clip (< 3 min) with no ending does not misfire fallback
+        XCTAssertNil(PlaybackIntervalEngine.endingTriggerTime(for: epNoEnding, duration: 90))
+    }
+
+    func testMultiTapSeekEngineProgression() {
+        XCTAssertEqual(MultiTapSeekEngine.totalSeconds(forTapCount: 1), 0)
+        XCTAssertEqual(MultiTapSeekEngine.totalSeconds(forTapCount: 2), 10)
+        XCTAssertEqual(MultiTapSeekEngine.totalSeconds(forTapCount: 3), 15)
+        XCTAssertEqual(MultiTapSeekEngine.totalSeconds(forTapCount: 4), 20)
+        XCTAssertEqual(MultiTapSeekEngine.totalSeconds(forTapCount: 5), 25)
+        XCTAssertEqual(MultiTapSeekEngine.incrementalDelta(forTapCount: 2), 10)
+        XCTAssertEqual(MultiTapSeekEngine.incrementalDelta(forTapCount: 3), 5)
+        XCTAssertEqual(MultiTapSeekEngine.incrementalDelta(forTapCount: 4), 5)
+    }
+
+    func testLongPressSpeedEngineDragSteps() {
+        XCTAssertEqual(LongPressSpeedEngine.speed(forHorizontalDelta: 0), 2.0)
+        XCTAssertEqual(LongPressSpeedEngine.speed(forHorizontalDelta: 45), 2.5)
+        XCTAssertEqual(LongPressSpeedEngine.speed(forHorizontalDelta: 90), 3.0)
+        XCTAssertEqual(LongPressSpeedEngine.speed(forHorizontalDelta: 300), 4.0)
+        XCTAssertEqual(LongPressSpeedEngine.speed(forHorizontalDelta: -45), 1.5)
+        XCTAssertEqual(LongPressSpeedEngine.speed(forHorizontalDelta: -200), 1.25)
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

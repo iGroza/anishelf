@@ -208,10 +208,26 @@ struct RootView: View {
                let first = anime.sortedEpisodes.first {
                 deepLinkPlayer = PlaybackSelection(anime: anime, episode: first)
             }
+        case "demo-tour":
+            selectedTab = .catalog
+            iOSTab = .catalog
+            try? await Task.sleep(for: .seconds(3.0))
+            catalogPath = NavigationPath([animeID])
+            try? await Task.sleep(for: .seconds(3.5))
+            if let anime = try? await AnimeAPI.shared.detail(id: animeID),
+               let first = anime.sortedEpisodes.first {
+                deepLinkPlayer = PlaybackSelection(anime: anime, episode: first)
+                try? await Task.sleep(for: .seconds(4.5))
+                NotificationCenter.default.post(name: .aniShelfDemoGestures, object: nil)
+            }
         default:
             break
         }
     }
+}
+
+extension Notification.Name {
+    static let aniShelfDemoGestures = Notification.Name("AniShelfDemoGestures")
 }
 
 private struct ContinueWatchingAccessory: View {
