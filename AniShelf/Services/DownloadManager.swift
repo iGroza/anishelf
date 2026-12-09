@@ -264,7 +264,6 @@ final class DownloadManager: NSObject, ObservableObject {
     private func fail(index: Int, message: String) {
         records[index].status = .failed
         records[index].error = message
-        errorMessage = message
         _ = persist()
     }
 
@@ -377,6 +376,9 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private static func downloadError(_ error: Error) -> String {
+        #if targetEnvironment(simulator)
+        return "Фоновая загрузка HLS недоступна в симуляторе iOS (работает на физическом устройстве)."
+        #else
         let nsError = error as NSError
         if (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError)
             || (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCannotWriteToFile) {
@@ -389,6 +391,7 @@ final class DownloadManager: NSObject, ObservableObject {
             }
         }
         return "Загрузка не завершена: \(error.localizedDescription)"
+        #endif
     }
 }
 

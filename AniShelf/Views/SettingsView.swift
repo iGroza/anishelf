@@ -24,6 +24,28 @@ struct SettingsView: View {
             }
             .listRowBackground(ShelfStyle.card)
 
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: icloud.status.isAvailable ? "icloud.fill" : "icloud.slash")
+                        .foregroundStyle(icloud.status.isAvailable ? ShelfStyle.accent : .secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Синхронизация прогресса")
+                        Text(icloud.status.title)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Button("Синхронизировать сейчас") {
+                    Task { await library.syncProgressWithICloud() }
+                }
+                .disabled(!icloud.status.isAvailable || icloud.status == .syncing)
+            } header: {
+                Text("iCloud Drive")
+            } footer: {
+                Text("Через iCloud Drive синхронизируется только прогресс просмотра (JSON). Скачанные видео хранятся исключительно на устройстве и исключены из резервных копий iCloud.")
+            }
+            .listRowBackground(ShelfStyle.card)
+
             Section("Просмотр и плеер") {
                 Picker("Качество видео", selection: $library.preferences.quality) {
                     ForEach(VideoQuality.allCases) { quality in
@@ -77,28 +99,6 @@ struct SettingsView: View {
                 Text("Загрузки")
             } footer: {
                 Text("По умолчанию сохраняем до 50 следующих серий после последней просмотренной. Новые серии добавляются при обновлении полки. iOS сама выбирает время фонового обновления. Изменение качества применяется к новым загрузкам.")
-            }
-            .listRowBackground(ShelfStyle.card)
-
-            Section {
-                HStack(spacing: 12) {
-                    Image(systemName: icloud.status.isAvailable ? "icloud.fill" : "icloud.slash")
-                        .foregroundStyle(icloud.status.isAvailable ? ShelfStyle.accent : .secondary)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Синхронизация прогресса")
-                        Text(icloud.status.title)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Button("Синхронизировать сейчас") {
-                    Task { await library.syncProgressWithICloud() }
-                }
-                .disabled(!icloud.status.isAvailable || icloud.status == .syncing)
-            } header: {
-                Text("iCloud Drive")
-            } footer: {
-                Text("Через iCloud Drive синхронизируется только прогресс просмотра (JSON). Скачанные видео хранятся исключительно на устройстве и исключены из резервных копий iCloud.")
             }
             .listRowBackground(ShelfStyle.card)
 

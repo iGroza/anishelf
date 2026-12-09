@@ -35,60 +35,131 @@ enum ShelfTab: String, CaseIterable, Identifiable {
 }
 
 struct RootView: View {
+    @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var downloads: DownloadManager
     @State private var selectedTab: ShelfTab? = .catalog
+    @State private var iOSTab: ShelfTab = .catalog
+    @State private var catalogPath = NavigationPath()
+    @State private var deepLinkPlayer: PlaybackSelection?
+    @State private var appliedLaunchRoute = false
 
     private var activeDownloadsCount: Int {
         downloads.records.filter { $0.status == .queued || $0.status == .downloading }.count
     }
 
     var body: some View {
-        #if os(macOS)
-        NavigationSplitView {
-            List(ShelfTab.allCases, selection: $selectedTab) { tab in
-                HStack {
-                    Label(tab.title, systemImage: tab.systemImage)
-                    if tab == .downloads && activeDownloadsCount > 0 {
-                        Spacer()
-                        Text("\(activeDownloadsCount)")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(ShelfStyle.accent, in: Capsule())
-                            .foregroundStyle(ShelfStyle.background)
+        Group {
+            #if os(macOS)
+            NavigationSplitView {
+                List(ShelfTab.allCases, selection: $selectedTab) { tab in
+                    HStack {
+                        Label(tab.title, systemImage: tab.systemImage)
+                        if tab == .downloads && activeDownloadsCount > 0 {
+                            Spacer()
+                            Text("\(activeDownloadsCount)")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(ShelfStyle.accent, in: Capsule())
+                                .foregroundStyle(ShelfStyle.background)
+                        }
+                    }
+                    .tag(tab)
+                }
+                .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 260)
+                .navigationTitle("AniShelf")
+            } detail: {
+                NavigationStack(path: $catalogPath) {
+                    switch selectedTab ?? .catalog {
+                    case .catalog: CatalogView()
+                    case .library: LibraryView()
+                    case .downloads: DownloadsView()
+                    case .settings: SettingsView()
                     }
                 }
-                .tag(tab)
-            }
-            .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 260)
-            .navigationTitle("AniShelf")
-        } detail: {
-            NavigationStack {
-                switch selectedTab ?? .catalog {
-                case .catalog: CatalogView()
-                case .library: LibraryView()
-                case .downloads: DownloadsView()
-                case .settings: SettingsView()
+                .navigationDestination(for: Int.self) { animeID in
+                    DetailView(animeID: animeID)
                 }
             }
-        }
-        .tint(ShelfStyle.accent)
-        .preferredColorScheme(.dark)
-        #else
-        TabView {
-            NavigationStack { CatalogView() }
+            #else
+            TabView(selection: $iOSTab) {
+                NavigationStack(path: $catalogPath) {
+                    CatalogView()
+                        .navigationDestination(for: Int.self) { animeID in
+                            DetailView(animeID: animeID)
+                        }
+                }
                 .tabItem { Label("Каталог", systemImage: "square.grid.2x2") }
-            NavigationStack { LibraryView() }
-                .tabItem { Label("Моя полка", systemImage: "books.vertical") }
-            NavigationStack { DownloadsView() }
-                .tabItem { Label("Загрузки", systemImage: "arrow.down.circle") }
-                .badge(activeDownloadsCount)
-            NavigationStack { SettingsView() }
-                .tabItem { Label("Настройки", systemImage: "slider.horizontal.3") }
+                .tag(ShelfTab.catalog)
+
+                NavigationStack { LibraryView() }
+                    .tabItem { Label("Моя полка", systemImage: "books.vertical") }
+                    .tag(ShelfTab.library)
+
+                NavigationStack { DownloadsView() }
+                    .tabItem { Label("Загрузки", systemImage: "arrow.down.circle") }
+                    .badge(activeDownloadsCount)
+                    .tag(ShelfTab.downloads)
+
+                NavigationStack { SettingsView() }
+                    .tabItem { Label("Настройки", systemImage: "slider.horizontal.3") }
+                    .tag(ShelfTab.settings)
+            }
+            #endif
         }
         .tint(ShelfStyle.accent)
         .preferredColorScheme(.dark)
-        #endif
+        .playerPresentation(selection: $deepLinkPlayer)
+        .task {
+            await applyLaunchRouteIfPresent()
+        }
+    }
+
+    private func applyLaunchRouteIfPresent() async {
+        guard !appliedLaunchRoute else { return }
+        appliedLaunchRoute = true
+        let args = ProcessInfo.processInfo.arguments
+        guard let idx = args.firstIndex(of: "-anishelf-screen"), idx + 1 < args.count else { return }
+        let screen = args[idx + 1]
+        let animeID: Int = {
+            if let idIdx = args.firstIndex(of: "-anishelf-anime-id"),
+               idIdx + 1 < args.count,
+               let parsed = Int(args[idIdx + 1]) {
+                return parsed
+            }
+            return 10337
+        }()
+
+        switch screen {
+        case "catalog":
+            selectedTab = .catalog
+            iOSTab = .catalog
+        case "library":
+            selectedTab = .library
+            iOSTab = .library
+        case "settings":
+            selectedTab = .settings
+            iOSTab = .settings
+        case "detail":
+            selectedTab = .catalog
+            iOSTab = .catalog
+            catalogPath = NavigationPath([animeID])
+        case "downloads":
+            if let anime = try? await AnimeAPI.shared.detail(id: animeID) {
+                for ep in anime.sortedEpisodes.prefix(3) {
+                    downloads.enqueue(anime: anime, episode: ep, automatic: false)
+                }
+            }
+            selectedTab = .downloads
+            iOSTab = .downloads
+        case "player":
+            if let anime = try? await AnimeAPI.shared.detail(id: animeID),
+               let first = anime.sortedEpisodes.first {
+                deepLinkPlayer = PlaybackSelection(anime: anime, episode: first)
+            }
+        default:
+            break
+        }
     }
 }
 
