@@ -241,6 +241,15 @@ final class DownloadManager: NSObject, ObservableObject {
         removeRecords(episodeIDs: Set(obsolete.map(\.id)))
     }
 
+    func cancelObsoleteDownloads(animeID: Int, maxOrdinal: Double) {
+        let obsolete = records.filter {
+            $0.anime.id == animeID
+                && $0.episode.ordinal <= maxOrdinal
+                && ($0.status == .queued || $0.status == .downloading)
+        }
+        removeRecords(episodeIDs: Set(obsolete.map(\.id)))
+    }
+
     func syncAutomaticWindow(animeID: Int, episodeIDs: Set<String>) {
         let obsolete = records.filter {
             $0.anime.id == animeID && $0.automatic && !episodeIDs.contains($0.id)

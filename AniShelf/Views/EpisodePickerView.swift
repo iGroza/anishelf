@@ -56,6 +56,7 @@ struct EpisodePickerView: View {
     let isSheetMode: Bool
     var initialQuery: String = ""
     let onSelectEpisode: (Episode) -> Void
+    var onSelectDub: ((DubTrack) -> Void)?
     var onDismiss: (() -> Void)?
 
     @EnvironmentObject private var library: LibraryStore
@@ -65,6 +66,7 @@ struct EpisodePickerView: View {
     @State private var selectedBucket: EpisodeRangeBucket?
     @State private var sortOrder: EpisodeSortOrder = .ascending
     @State private var didInitialize = false
+    @FocusState private var isSearchFocused: Bool
     @Namespace private var rangeNamespace
 
     private var activeDub: DubTrack {
@@ -155,6 +157,7 @@ struct EpisodePickerView: View {
                                         episode: episode,
                                         isCurrent: episode.id == currentEpisodeID,
                                         onPlay: {
+                                            isSearchFocused = false
                                             ShelfHaptics.impact(.light)
                                             onSelectEpisode(episode)
                                         }
@@ -165,6 +168,7 @@ struct EpisodePickerView: View {
                             .padding(.horizontal, 16)
                             .padding(.bottom, 24)
                         }
+                        .scrollDismissesKeyboard(.interactively)
                     }
                 }
                 .shelfBackground()
@@ -177,7 +181,7 @@ struct EpisodePickerView: View {
                         Button("Закрыть") { onDismiss?() }
                     }
                     ToolbarItem(placement: .automatic) {
-                        DubSwitcherPill(anime: anime)
+                        DubSwitcherPill(anime: anime, onSelectDub: onSelectDub)
                     }
                 }
                 .onAppear {
@@ -205,7 +209,7 @@ struct EpisodePickerView: View {
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(.secondary)
                     Spacer()
-                    DubSwitcherPill(anime: anime)
+                    DubSwitcherPill(anime: anime, onSelectDub: onSelectDub)
                 }
 
                 if allEpisodes.isEmpty {
@@ -232,6 +236,7 @@ struct EpisodePickerView: View {
                                     episode: episode,
                                     isCurrent: episode.id == currentEpisodeID,
                                     onPlay: {
+                                        isSearchFocused = false
                                         ShelfHaptics.impact(.light)
                                         onSelectEpisode(episode)
                                     }
@@ -255,11 +260,14 @@ struct EpisodePickerView: View {
                         .foregroundStyle(.secondary)
                     TextField("Номер или название серии…", text: $query)
                         .textFieldStyle(.plain)
+                        .focused($isSearchFocused)
+                        .submitLabel(.search)
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         #endif
                         .onSubmit {
+                            isSearchFocused = false
                             if let jump = jumpEpisode {
                                 ShelfHaptics.impact(.medium)
                                 onSelectEpisode(jump)
@@ -268,6 +276,7 @@ struct EpisodePickerView: View {
                     if !query.isEmpty {
                         Button {
                             query = ""
+                            isSearchFocused = false
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
@@ -279,6 +288,17 @@ struct EpisodePickerView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .shelfGlass(.regular, in: Capsule())
+
+                if isSearchFocused {
+                    Button("Готово") {
+                        isSearchFocused = false
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ShelfStyle.accent)
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 6)
+                    .transition(.opacity)
+                }
 
                 Button {
                     ShelfHaptics.impact(.light)
@@ -299,6 +319,7 @@ struct EpisodePickerView: View {
             // Instant jump-to-number button when typing an episode number
             if let jump = jumpEpisode {
                 Button {
+                    isSearchFocused = false
                     ShelfHaptics.impact(.medium)
                     onSelectEpisode(jump)
                 } label: {
@@ -329,6 +350,7 @@ struct EpisodePickerView: View {
                             ForEach(buckets) { bucket in
                                 let isSelected = (selectedBucket == bucket)
                                 Button {
+                                    isSearchFocused = false
                                     ShelfHaptics.impact(.light)
                                     withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
                                         selectedBucket = bucket
@@ -352,6 +374,7 @@ struct EpisodePickerView: View {
 
                             if let target = recommendedID {
                                 Button {
+                                    isSearchFocused = false
                                     ShelfHaptics.impact(.light)
                                     if let bucket = EpisodePickerEngine.bucketContaining(
                                         episodeID: target,
@@ -425,14 +448,21 @@ struct EpisodePickerRow: View {
                         }
 
                         HStack(spacing: 8) {
-                            if progress?.completed == true {
-                                Text("Просмотрено")
+                            if let progress, progress.completed {
+                                Text(WatchTimestampFormatter.label(for: progress))
                                     .font(.caption2.weight(.medium))
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             } else if let progress, progress.duration > 0, progress.seconds > 0 {
-                                ProgressView(value: min(1, max(0, progress.seconds / progress.duration)))
-                                    .tint(ShelfStyle.accent)
-                                    .frame(maxWidth: 130)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    ProgressView(value: min(1, max(0, progress.seconds / progress.duration)))
+                                        .tint(ShelfStyle.accent)
+                                        .frame(maxWidth: 130)
+                                    Text(WatchTimestampFormatter.label(for: progress))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
                             } else if !playable {
                                 Text("Видео пока недоступно")
                                     .font(.caption2)
@@ -506,7 +536,7 @@ struct EpisodePickerRow: View {
                 } else {
                     Button("Отметить просмотренным", systemImage: "checkmark.circle") {
                         ShelfHaptics.success()
-                        library.markWatched(episode)
+                        library.markWatched(episode, in: anime)
                         Task { await downloads.reconcile() }
                     }
                 }

@@ -8,6 +8,8 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var subscriptions: [Subscription] = []
     @Published private(set) var progress: [String: PlaybackProgress] = [:]
     @Published private(set) var preferredDubByAnime: [Int: String] = [:]
+    @Published private(set) var episodeSkipOverrides: [String: CustomSkipOverride] = [:]
+    @Published private(set) var dubSkipOverrides: [String: CustomSkipOverride] = [:]
     @Published var preferences = Preferences() {
         didSet {
             guard !isRestoringSnapshot else { return }
@@ -42,6 +44,8 @@ final class LibraryStore: ObservableObject {
         var preferences: Preferences
         var lastChecked: Date?
         var preferredDubByAnime: [Int: String]?
+        var episodeSkipOverrides: [String: CustomSkipOverride]?
+        var dubSkipOverrides: [String: CustomSkipOverride]?
     }
 
     init(storageName: String = "library.json", startICloudSync: Bool = true) {
@@ -55,6 +59,8 @@ final class LibraryStore: ObservableObject {
             preferences = restoredPreferences
             lastChecked = saved.lastChecked
             preferredDubByAnime = saved.preferredDubByAnime ?? [:]
+            episodeSkipOverrides = saved.episodeSkipOverrides ?? [:]
+            dubSkipOverrides = saved.dubSkipOverrides ?? [:]
         }
         isRestoringSnapshot = false
 
@@ -110,7 +116,35 @@ final class LibraryStore: ObservableObject {
         anime.resolvedDub(preferredID: preferredDubByAnime[anime.id])
     }
 
-    func record(episodeID: String, seconds: Double, duration: Double, completed: Bool = false) {
+    static func dubOverrideKey(animeID: Int, dubID: String) -> String {
+        "\(animeID)::\(dubID)"
+    }
+
+    func episodeSkipOverride(for episodeID: String) -> CustomSkipOverride? {
+        episodeSkipOverrides[episodeID]
+    }
+
+    func dubSkipOverride(animeID: Int, dubID: String) -> CustomSkipOverride? {
+        dubSkipOverrides[Self.dubOverrideKey(animeID: animeID, dubID: dubID)]
+    }
+
+    func setEpisodeSkipOverride(_ override: CustomSkipOverride?, for episodeID: String) {
+        episodeSkipOverrides[episodeID] = override
+        save()
+    }
+
+    func setDubSkipOverride(_ override: CustomSkipOverride?, animeID: Int, dubID: String) {
+        dubSkipOverrides[Self.dubOverrideKey(animeID: animeID, dubID: dubID)] = override
+        save()
+    }
+
+    func record(
+        episodeID: String,
+        seconds: Double,
+        duration: Double,
+        completed: Bool = false,
+        inAnime anime: Anime? = nil
+    ) {
         guard seconds.isFinite, duration.isFinite, seconds >= 0, duration > 0 else { return }
         let now = Date()
         let existing = progress[episodeID]
@@ -125,6 +159,11 @@ final class LibraryStore: ObservableObject {
             completedAt: completedAt,
             updatedAt: now
         )
+
+        if completed && !wasCompleted {
+            inferEarlierWatchedEpisodes(completedEpisodeID: episodeID, anime: anime, now: now)
+        }
+
         save()
         scheduleICloudSync()
         if completed && !wasCompleted {
@@ -132,9 +171,48 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    func markWatched(_ episode: Episode) {
+    /// Marks earlier episodes (`ordinal < completedEpisode.ordinal`) as watched without
+    /// overwriting existing `completedAt` timestamps, and cancels obsolete queued/active downloads.
+    func inferEarlierWatchedEpisodes(completedEpisodeID: String, anime: Anime? = nil, now: Date = Date()) {
+        let targetAnime: Anime? = anime ?? subscriptions.first(where: { sub in
+            sub.anime.availableDubs.contains { dub in dub.sortedEpisodes.contains { $0.id == completedEpisodeID } }
+                || sub.anime.sortedEpisodes.contains { $0.id == completedEpisodeID }
+        })?.anime
+
+        guard let resolvedAnime = targetAnime else { return }
+
+        let matchingDub = resolvedAnime.availableDubs.first { dub in
+            dub.sortedEpisodes.contains { $0.id == completedEpisodeID }
+        }
+        let episodes = matchingDub?.sortedEpisodes ?? resolvedAnime.sortedEpisodes
+        guard let completedEpisode = episodes.first(where: { $0.id == completedEpisodeID }) else { return }
+
+        var obsoleteIDs = Set<String>()
+        for ep in episodes where ep.ordinal <= completedEpisode.ordinal {
+            obsoleteIDs.insert(ep.id)
+            if ep.ordinal < completedEpisode.ordinal {
+                if progress[ep.id]?.completed == true {
+                    // Preserve real existing completedAt timestamp.
+                    continue
+                }
+                let dur = Double(ep.safeDuration ?? 1)
+                progress[ep.id] = PlaybackProgress(
+                    seconds: dur,
+                    duration: dur,
+                    completed: true,
+                    completedAt: now,
+                    updatedAt: now
+                )
+            }
+        }
+
+        // Cancel any queued/in-progress downloads for episodes at or before the latest watched ordinal.
+        DownloadManager.shared.cancelObsoleteDownloads(animeID: resolvedAnime.id, maxOrdinal: completedEpisode.ordinal)
+    }
+
+    func markWatched(_ episode: Episode, in anime: Anime? = nil) {
         let duration = Double(episode.safeDuration ?? 1)
-        record(episodeID: episode.id, seconds: duration, duration: duration, completed: true)
+        record(episodeID: episode.id, seconds: duration, duration: duration, completed: true, inAnime: anime)
     }
 
     func markUnwatched(_ episode: Episode) {
@@ -259,7 +337,9 @@ final class LibraryStore: ObservableObject {
                     progress: progress,
                     preferences: preferences,
                     lastChecked: lastChecked,
-                    preferredDubByAnime: preferredDubByAnime
+                    preferredDubByAnime: preferredDubByAnime,
+                    episodeSkipOverrides: episodeSkipOverrides,
+                    dubSkipOverrides: dubSkipOverrides
                 ),
                 name: storageName
             )

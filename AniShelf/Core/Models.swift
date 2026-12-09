@@ -25,6 +25,119 @@ struct ShikimoriInfo: Codable, Hashable {
     var id: Int?
 }
 
+struct MalInfo: Codable, Hashable {
+    var id: Int?
+}
+
+struct CustomSkipOverride: Codable, Equatable {
+    var opening: SkipInterval?
+    var ending: SkipInterval?
+}
+
+enum SkipTimingsSource: String, Equatable {
+    case manualEpisode = "Вручную (серия)"
+    case manualDub = "Вручную (озвучка)"
+    case aniSkip = "AniSkip"
+    case source = "Источник"
+    case none = "Не определено"
+}
+
+struct ResolvedSkipTimings: Equatable {
+    var opening: SkipInterval?
+    var ending: SkipInterval?
+    var openingSource: SkipTimingsSource
+    var endingSource: SkipTimingsSource
+}
+
+enum SkipTimingsResolver {
+    static func resolve(
+        episodeOverride: CustomSkipOverride?,
+        dubOverride: CustomSkipOverride?,
+        aniSkip: AniSkipResult?,
+        sourceOpening: SkipInterval?,
+        sourceEnding: SkipInterval?
+    ) -> ResolvedSkipTimings {
+        let opening: SkipInterval?
+        let openingSource: SkipTimingsSource
+        if let manual = episodeOverride?.opening?.validRange {
+            opening = SkipInterval(start: manual.start, stop: manual.stop)
+            openingSource = .manualEpisode
+        } else if let manualDub = dubOverride?.opening?.validRange {
+            opening = SkipInterval(start: manualDub.start, stop: manualDub.stop)
+            openingSource = .manualDub
+        } else if let asOp = aniSkip?.opening?.validRange {
+            opening = SkipInterval(start: asOp.start, stop: asOp.stop)
+            openingSource = .aniSkip
+        } else if let src = sourceOpening?.validRange {
+            opening = SkipInterval(start: src.start, stop: src.stop)
+            openingSource = .source
+        } else {
+            opening = nil
+            openingSource = .none
+        }
+
+        let ending: SkipInterval?
+        let endingSource: SkipTimingsSource
+        if let manual = episodeOverride?.ending?.validRange {
+            ending = SkipInterval(start: manual.start, stop: manual.stop)
+            endingSource = .manualEpisode
+        } else if let manualDub = dubOverride?.ending?.validRange {
+            ending = SkipInterval(start: manualDub.start, stop: manualDub.stop)
+            endingSource = .manualDub
+        } else if let asEd = aniSkip?.ending?.validRange {
+            ending = SkipInterval(start: asEd.start, stop: asEd.stop)
+            endingSource = .aniSkip
+        } else if let src = sourceEnding, let start = src.start, start.isFinite, start >= 0 {
+            ending = src
+            endingSource = .source
+        } else {
+            ending = nil
+            endingSource = .none
+        }
+
+        return ResolvedSkipTimings(
+            opening: opening,
+            ending: ending,
+            openingSource: openingSource,
+            endingSource: endingSource
+        )
+    }
+}
+
+enum WatchTimestampFormatter {
+    static func label(for progress: PlaybackProgress, now: Date = Date(), calendar: Calendar = .current) -> String {
+        if progress.completed {
+            let date = progress.completedAt ?? progress.updatedAt
+            return "Просмотрено · \(shortDateTime(date, now: now, calendar: calendar))"
+        }
+        return "Смотрели · \(shortDateTime(progress.updatedAt, now: now, calendar: calendar))"
+    }
+
+    static func shortDateTime(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let timeFormatter = DateFormatter()
+        timeFormatter.locale = Locale(identifier: "ru_RU")
+        timeFormatter.calendar = calendar
+        timeFormatter.timeZone = calendar.timeZone
+        timeFormatter.dateFormat = "HH:mm"
+        let timePart = timeFormatter.string(from: date)
+
+        if calendar.isDate(date, inSameDayAs: now) {
+            return "сегодня, \(timePart)"
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return "вчера, \(timePart)"
+        }
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "ru_RU")
+        dateFormatter.calendar = calendar
+        dateFormatter.timeZone = calendar.timeZone
+        dateFormatter.dateFormat = "d MMM"
+        let dayPart = dateFormatter.string(from: date).replacingOccurrences(of: ".", with: "")
+        return "\(dayPart), \(timePart)"
+    }
+}
+
 struct KodikEpisodeRef: Codable, Hashable {
     var mediaID: String
     var mediaHash: String
@@ -60,6 +173,11 @@ struct Anime: Codable, Identifiable, Hashable {
     var publishDay: PublishDay?
     var genres: [AnimeGenre]?
     var shikimori: ShikimoriInfo?
+    var mal: MalInfo?
+
+    var effectiveMalID: Int? {
+        mal?.id ?? shikimori?.id
+    }
 
     var title: String { name.main }
 
@@ -214,6 +332,7 @@ enum URLPolicy {
     private static let apiExactHosts: Set<String> = [
         "aniliberty.top",
         "api.aniliberty.top",
+        "api.aniskip.com",
         "kodik-add.com",
         "kodik-api.com",
         "kodikplayer.com",

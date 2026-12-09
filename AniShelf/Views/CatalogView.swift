@@ -133,6 +133,7 @@ struct CatalogView: View {
             .padding(20)
         }
         .shelfBackground()
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("AniShelf")
         .searchable(text: $search, prompt: "Название аниме")
         .autocorrectionDisabled()

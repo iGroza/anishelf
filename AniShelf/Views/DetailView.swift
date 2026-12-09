@@ -82,6 +82,7 @@ struct DetailView: View {
             }
         }
         .shelfBackground()
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle(anime?.title ?? "Аниме")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
