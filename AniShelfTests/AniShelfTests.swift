@@ -796,6 +796,59 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(afterHealthy.resumeTime, 510.0)
     }
 
+    func testClosestDurationSiblingDubAndAniSkipFallback() {
+        // 1. Sibling dub closest-duration fallback: currentDuration = 1440 should pick 1438 over 1320 and 1560
+        let siblings = [
+            SiblingSkipCandidate(
+                dubTitle: "ShortDub",
+                duration: 1320,
+                opening: SkipInterval(start: 10, stop: 90),
+                ending: SkipInterval(start: 1200, stop: 1290)
+            ),
+            SiblingSkipCandidate(
+                dubTitle: "AniLibria",
+                duration: 1438,
+                opening: SkipInterval(start: 45, stop: 125),
+                ending: SkipInterval(start: 1330, stop: 1420)
+            ),
+            SiblingSkipCandidate(
+                dubTitle: "LongDub",
+                duration: 1560,
+                opening: SkipInterval(start: 80, stop: 170),
+                ending: SkipInterval(start: 1450, stop: 1540)
+            )
+        ]
+
+        let resolved = SkipTimingsResolver.resolve(
+            episodeOverride: nil,
+            dubOverride: nil,
+            aniSkip: nil,
+            sourceOpening: nil,
+            sourceEnding: nil,
+            currentDuration: 1440,
+            siblingCandidates: siblings
+        )
+        XCTAssertEqual(resolved.opening?.start, 45)
+        XCTAssertEqual(resolved.opening?.stop, 125)
+        XCTAssertEqual(resolved.openingSource, .borrowedDub("AniLibria"))
+        XCTAssertEqual(resolved.ending?.start, 1330)
+        XCTAssertEqual(resolved.endingSource, .borrowedDub("AniLibria"))
+
+        // 2. AniSkip multiple candidates: picks episodeLength closest to targetDuration (1440 -> 1438 over 1300)
+        let multiAniSkipJSON = """
+        {
+          "found": true,
+          "results": [
+            { "interval": { "startTime": 5.0, "endTime": 95.0 }, "skipType": "op", "episodeLength": 1300.0 },
+            { "interval": { "startTime": 42.0, "endTime": 132.0 }, "skipType": "op", "episodeLength": 1438.0 }
+          ]
+        }
+        """
+        let parsed = AniSkipService.parseResponse(data: Data(multiAniSkipJSON.utf8), targetDuration: 1440)
+        XCTAssertEqual(parsed.opening?.start, 42.0)
+        XCTAssertEqual(parsed.opening?.stop, 132.0)
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

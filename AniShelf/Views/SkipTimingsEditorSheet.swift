@@ -35,7 +35,7 @@ struct SkipTimingsEditorSheet: View {
 
                     zoneCard(
                         title: "Опенинг (OP)",
-                        sourceLabel: playback.resolvedTimings.openingSource.rawValue,
+                        sourceLabel: playback.resolvedTimings.openingSource.displayTitle,
                         tint: ShelfStyle.accent,
                         enabled: $openingEnabled,
                         start: $openingStart,
@@ -44,7 +44,7 @@ struct SkipTimingsEditorSheet: View {
 
                     zoneCard(
                         title: "Эндинг (ED)",
-                        sourceLabel: playback.resolvedTimings.endingSource.rawValue,
+                        sourceLabel: playback.resolvedTimings.endingSource.displayTitle,
                         tint: .orange,
                         enabled: $endingEnabled,
                         start: $endingStart,

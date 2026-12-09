@@ -9,7 +9,7 @@ actor AniSkipService {
     static let shared = AniSkipService()
 
     private let session: URLSession
-    private var cache: [String: AniSkipResult] = [:]
+    private var rawCache: [String: Data] = [:]
     private let maxBytes = 512 * 1024
 
     init() {
@@ -20,11 +20,11 @@ actor AniSkipService {
         session = URLSession(configuration: config)
     }
 
-    func fetchSkipTimes(malID: Int, episodeNumber: Int) async -> AniSkipResult? {
+    func fetchSkipTimes(malID: Int, episodeNumber: Int, episodeDuration: Double = 0) async -> AniSkipResult? {
         guard malID > 0, episodeNumber > 0 else { return nil }
         let key = "\(malID)-\(episodeNumber)"
-        if let hit = cache[key] {
-            return hit
+        if let cachedData = rawCache[key] {
+            return Self.parseResponse(data: cachedData, targetDuration: episodeDuration)
         }
 
         let urlString = "https://api.aniskip.com/v2/skip-times/\(malID)/\(episodeNumber)?types=op&types=ed&episodeLength=0"
@@ -43,15 +43,14 @@ actor AniSkipService {
                 guard data.count < maxBytes else { return nil }
                 data.append(byte)
             }
-            let parsed = Self.parseResponse(data: data)
-            cache[key] = parsed
-            return parsed
+            rawCache[key] = data
+            return Self.parseResponse(data: data, targetDuration: episodeDuration)
         } catch {
             return nil
         }
     }
 
-    nonisolated static func parseResponse(data: Data) -> AniSkipResult {
+    nonisolated static func parseResponse(data: Data, targetDuration: Double = 0) -> AniSkipResult {
         struct Response: Decodable {
             struct Item: Decodable {
                 struct Interval: Decodable {
@@ -60,6 +59,7 @@ actor AniSkipService {
                 }
                 var interval: Interval
                 var skipType: String
+                var episodeLength: Double?
             }
             var found: Bool?
             var results: [Item]?
@@ -71,26 +71,45 @@ actor AniSkipService {
             return AniSkipResult(opening: nil, ending: nil)
         }
 
-        var opening: SkipInterval?
-        var ending: SkipInterval?
+        var opCandidates: [(interval: SkipInterval, length: Double?)] = []
+        var edCandidates: [(interval: SkipInterval, length: Double?)] = []
 
         for item in results {
             let start = item.interval.startTime
             let stop = item.interval.endTime
             guard start.isFinite, stop.isFinite, start >= 0, stop > start, stop <= 86_400 else { continue }
+            let len: Double? = {
+                guard let l = item.episodeLength, l.isFinite, l > 0 else { return nil }
+                return l
+            }()
             switch item.skipType.lowercased() {
             case "op", "mixed-op":
-                if opening == nil {
-                    opening = SkipInterval(start: start, stop: stop)
-                }
+                opCandidates.append((SkipInterval(start: start, stop: stop), len))
             case "ed", "mixed-ed":
-                if ending == nil {
-                    ending = SkipInterval(start: start, stop: stop)
-                }
+                edCandidates.append((SkipInterval(start: start, stop: stop), len))
             default:
                 break
             }
         }
-        return AniSkipResult(opening: opening, ending: ending)
+
+        return AniSkipResult(
+            opening: bestCandidate(from: opCandidates, targetDuration: targetDuration),
+            ending: bestCandidate(from: edCandidates, targetDuration: targetDuration)
+        )
+    }
+
+    private nonisolated static func bestCandidate(
+        from candidates: [(interval: SkipInterval, length: Double?)],
+        targetDuration: Double
+    ) -> SkipInterval? {
+        guard !candidates.isEmpty else { return nil }
+        guard targetDuration.isFinite, targetDuration > 0 else {
+            return candidates.first?.interval
+        }
+        return candidates.min { lhs, rhs in
+            let lDiff = lhs.length.map { abs($0 - targetDuration) } ?? Double.greatestFiniteMagnitude
+            let rDiff = rhs.length.map { abs($0 - targetDuration) } ?? Double.greatestFiniteMagnitude
+            return lDiff < rDiff
+        }?.interval
     }
 }

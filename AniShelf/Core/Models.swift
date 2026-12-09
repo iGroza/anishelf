@@ -34,12 +34,31 @@ struct CustomSkipOverride: Codable, Equatable {
     var ending: SkipInterval?
 }
 
-enum SkipTimingsSource: String, Equatable {
-    case manualEpisode = "Вручную (серия)"
-    case manualDub = "Вручную (озвучка)"
-    case aniSkip = "AniSkip"
-    case source = "Источник"
-    case none = "Не определено"
+enum SkipTimingsSource: Equatable {
+    case manualEpisode
+    case manualDub
+    case aniSkip
+    case source
+    case borrowedDub(String)
+    case none
+
+    var displayTitle: String {
+        switch self {
+        case .manualEpisode: return "Вручную (серия)"
+        case .manualDub: return "Вручную (озвучка)"
+        case .aniSkip: return "AniSkip"
+        case .source: return "Источник"
+        case .borrowedDub(let name): return "Из \(name) (по длительности)"
+        case .none: return "Не определено"
+        }
+    }
+}
+
+struct SiblingSkipCandidate: Equatable {
+    var dubTitle: String
+    var duration: Double?
+    var opening: SkipInterval?
+    var ending: SkipInterval?
 }
 
 struct ResolvedSkipTimings: Equatable {
@@ -55,8 +74,12 @@ enum SkipTimingsResolver {
         dubOverride: CustomSkipOverride?,
         aniSkip: AniSkipResult?,
         sourceOpening: SkipInterval?,
-        sourceEnding: SkipInterval?
+        sourceEnding: SkipInterval?,
+        currentDuration: Double = 0,
+        siblingCandidates: [SiblingSkipCandidate] = []
     ) -> ResolvedSkipTimings {
+        let hasKnownDuration = currentDuration.isFinite && currentDuration > 0
+
         let opening: SkipInterval?
         let openingSource: SkipTimingsSource
         if let manual = episodeOverride?.opening?.validRange {
@@ -71,6 +94,9 @@ enum SkipTimingsResolver {
         } else if let src = sourceOpening?.validRange {
             opening = SkipInterval(start: src.start, stop: src.stop)
             openingSource = .source
+        } else if let borrowed = bestSiblingOpening(from: siblingCandidates, currentDuration: hasKnownDuration ? currentDuration : nil) {
+            opening = borrowed.interval
+            openingSource = .borrowedDub(borrowed.dubTitle)
         } else {
             opening = nil
             openingSource = .none
@@ -90,6 +116,9 @@ enum SkipTimingsResolver {
         } else if let src = sourceEnding, let start = src.start, start.isFinite, start >= 0 {
             ending = src
             endingSource = .source
+        } else if let borrowed = bestSiblingEnding(from: siblingCandidates, currentDuration: hasKnownDuration ? currentDuration : nil) {
+            ending = borrowed.interval
+            endingSource = .borrowedDub(borrowed.dubTitle)
         } else {
             ending = nil
             endingSource = .none
@@ -101,6 +130,58 @@ enum SkipTimingsResolver {
             openingSource: openingSource,
             endingSource: endingSource
         )
+    }
+
+    private static func bestSiblingOpening(
+        from candidates: [SiblingSkipCandidate],
+        currentDuration: Double?
+    ) -> (interval: SkipInterval, dubTitle: String)? {
+        let valid: [(interval: SkipInterval, dubTitle: String, duration: Double?)] = candidates.compactMap { candidate in
+            guard let range = candidate.opening?.validRange else { return nil }
+            if let currentDuration {
+                guard range.start < currentDuration else { return nil }
+                let clampedStop = min(range.stop, currentDuration)
+                guard clampedStop > range.start else { return nil }
+                return (SkipInterval(start: range.start, stop: clampedStop), candidate.dubTitle, candidate.duration)
+            }
+            return (SkipInterval(start: range.start, stop: range.stop), candidate.dubTitle, candidate.duration)
+        }
+        guard let best = pickClosestDuration(valid, currentDuration: currentDuration) else { return nil }
+        return (best.interval, best.dubTitle)
+    }
+
+    private static func bestSiblingEnding(
+        from candidates: [SiblingSkipCandidate],
+        currentDuration: Double?
+    ) -> (interval: SkipInterval, dubTitle: String)? {
+        let valid: [(interval: SkipInterval, dubTitle: String, duration: Double?)] = candidates.compactMap { candidate in
+            guard let ed = candidate.ending, let start = ed.start, start.isFinite, start >= 0 else { return nil }
+            if let currentDuration, start >= currentDuration { return nil }
+            let clampedStop: Double?
+            if let stop = ed.stop, stop.isFinite, stop > start {
+                clampedStop = currentDuration.map { min(stop, $0) } ?? stop
+            } else {
+                clampedStop = nil
+            }
+            return (SkipInterval(start: start, stop: clampedStop), candidate.dubTitle, candidate.duration)
+        }
+        guard let best = pickClosestDuration(valid, currentDuration: currentDuration) else { return nil }
+        return (best.interval, best.dubTitle)
+    }
+
+    private static func pickClosestDuration(
+        _ items: [(interval: SkipInterval, dubTitle: String, duration: Double?)],
+        currentDuration: Double?
+    ) -> (interval: SkipInterval, dubTitle: String, duration: Double?)? {
+        guard !items.isEmpty else { return nil }
+        guard let currentDuration, currentDuration > 0 else {
+            return items.first(where: { ($0.duration ?? 0) > 0 }) ?? items.first
+        }
+        return items.min { lhs, rhs in
+            let lDiff = (lhs.duration.flatMap { $0 > 0 ? abs($0 - currentDuration) : nil }) ?? Double.greatestFiniteMagnitude
+            let rDiff = (rhs.duration.flatMap { $0 > 0 ? abs($0 - currentDuration) : nil }) ?? Double.greatestFiniteMagnitude
+            return lDiff < rDiff
+        }
     }
 }
 

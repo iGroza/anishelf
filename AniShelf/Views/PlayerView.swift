@@ -228,15 +228,33 @@ final class PlaybackController: NSObject, ObservableObject {
     }
 
     func refreshResolvedTimings() {
-        let currentDubID = LibraryStore.shared.resolvedDub(for: anime).id
+        let currentDub = LibraryStore.shared.resolvedDub(for: anime)
+        let currentDubID = currentDub.id
         let epOverride = LibraryStore.shared.episodeSkipOverride(for: episode.id)
         let dubOverride = LibraryStore.shared.dubSkipOverride(animeID: anime.id, dubID: currentDubID)
+        let effectiveDuration = duration > 0 ? duration : Double(episode.safeDuration ?? 0)
+        let siblings: [SiblingSkipCandidate] = anime.availableDubs
+            .filter { $0.id != currentDubID }
+            .compactMap { dub -> SiblingSkipCandidate? in
+                guard let match = dub.sortedEpisodes.first(where: { abs($0.ordinal - episode.ordinal) < 0.001 }) else {
+                    return nil
+                }
+                guard match.opening?.validRange != nil || match.ending?.start != nil else { return nil }
+                return SiblingSkipCandidate(
+                    dubTitle: dub.title,
+                    duration: match.safeDuration.map(Double.init),
+                    opening: match.opening,
+                    ending: match.ending
+                )
+            }
         let resolved = SkipTimingsResolver.resolve(
             episodeOverride: epOverride,
             dubOverride: dubOverride,
             aniSkip: aniSkipResult,
             sourceOpening: sourceOpening,
-            sourceEnding: sourceEnding
+            sourceEnding: sourceEnding,
+            currentDuration: effectiveDuration,
+            siblingCandidates: siblings
         )
         resolvedTimings = resolved
         episode.opening = resolved.opening
@@ -271,12 +289,16 @@ final class PlaybackController: NSObject, ObservableObject {
 
     private func fetchAniSkipForCurrentEpisode(token: UUID) {
         aniSkipTask?.cancel()
-        aniSkipResult = nil
         guard let malID = anime.effectiveMalID else { return }
         let epNum = Int(episode.ordinal.rounded())
         guard epNum > 0 else { return }
+        let targetDuration = duration > 0 ? duration : Double(episode.safeDuration ?? 0)
         aniSkipTask = Task { @MainActor [weak self] in
-            let result = await AniSkipService.shared.fetchSkipTimes(malID: malID, episodeNumber: epNum)
+            let result = await AniSkipService.shared.fetchSkipTimes(
+                malID: malID,
+                episodeNumber: epNum,
+                episodeDuration: targetDuration
+            )
             guard let self, !Task.isCancelled, token == self.generation else { return }
             self.aniSkipResult = result
             self.refreshResolvedTimings()
@@ -408,7 +430,12 @@ final class PlaybackController: NSObject, ObservableObject {
                 if item.status == .readyToPlay {
                     self.isItemReady = true
                     let secs = item.duration.seconds
-                    if secs.isFinite, secs > 0 { self.duration = secs }
+                    if secs.isFinite, secs > 0 {
+                        self.duration = secs
+                        // Re-evaluate closest-duration OP/ED fallback (sibling dubs + AniSkip) using real item duration.
+                        self.fetchAniSkipForCurrentEpisode(token: token)
+                        self.refreshResolvedTimings()
+                    }
                     self.updateNowPlayingInfo()
                 } else if item.status == .failed {
                     self.isItemReady = false
@@ -1774,8 +1801,26 @@ struct PlayerView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.9))
 
-                ZStack(alignment: .leading) {
-                    // Subtle OP (teal) and ED (orange) skip-zone markers along the timeline.
+                Slider(
+                    value: Binding(
+                        get: { playback.isScrubbingTimeline ? playback.scrubPreviewTime : playback.time },
+                        set: { playback.scrubPreviewTime = $0 }
+                    ),
+                    in: 0...max(playback.duration, 1),
+                    onEditingChanged: { editing in
+                        playback.isScrubbingTimeline = editing
+                        if editing {
+                            playback.controlsVisible = true
+                        } else {
+                            playback.seek(playback.scrubPreviewTime)
+                            playback.scheduleControlsAutoHide()
+                        }
+                    }
+                )
+                .tint(ShelfStyle.accent)
+                .accessibilityLabel("Позиция воспроизведения")
+                .background {
+                    // Subtle OP (teal) and ED (orange) skip-zone markers constrained to the Slider's height.
                     if playback.duration > 0 {
                         GeometryReader { geo in
                             if let op = playback.resolvedTimings.opening?.validRange {
@@ -1798,25 +1843,6 @@ struct PlayerView: View {
                         }
                         .allowsHitTesting(false)
                     }
-
-                    Slider(
-                        value: Binding(
-                            get: { playback.isScrubbingTimeline ? playback.scrubPreviewTime : playback.time },
-                            set: { playback.scrubPreviewTime = $0 }
-                        ),
-                        in: 0...max(playback.duration, 1),
-                        onEditingChanged: { editing in
-                            playback.isScrubbingTimeline = editing
-                            if editing {
-                                playback.controlsVisible = true
-                            } else {
-                                playback.seek(playback.scrubPreviewTime)
-                                playback.scheduleControlsAutoHide()
-                            }
-                        }
-                    )
-                    .tint(ShelfStyle.accent)
-                    .accessibilityLabel("Позиция воспроизведения")
                 }
 
                 Text(formatTime(playback.duration))
@@ -1827,9 +1853,9 @@ struct PlayerView: View {
             .padding(.vertical, 8)
             .shelfGlass(.regular, in: Capsule())
 
-            // Control capsule: speed, quality, aspect fill, rotation, prev/next.
-            ShelfGlassContainer(spacing: 12) {
-                HStack(spacing: 16) {
+            // Control capsule: speed, quality, aspect fill, rotation, OP/ED, episodes, prev/next.
+            ShelfGlassContainer(spacing: 10) {
+                HStack(spacing: 12) {
                     Menu {
                         ForEach(rates, id: \.self) { rate in
                             Button {
@@ -1845,6 +1871,8 @@ struct PlayerView: View {
                     } label: {
                         Text("\(playback.rate.formatted())×")
                             .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(.white)
                     }
                     .accessibilityLabel("Скорость воспроизведения")
@@ -1867,6 +1895,8 @@ struct PlayerView: View {
                     } label: {
                         Text(playback.quality.title)
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(playback.isOffline ? Color.white.opacity(0.45) : Color.white)
                     }
                     .disabled(playback.isOffline)
@@ -1900,11 +1930,12 @@ struct PlayerView: View {
                         ShelfHaptics.impact(.light)
                         showSkipEditor = true
                     } label: {
-                        Label("OP/ED", systemImage: "slider.horizontal.3")
-                            .font(.caption.weight(.semibold))
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.subheadline.weight(.semibold))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Настроить тайминги OP и ED")
+                    .help("Тайминги OP / ED")
+                    .accessibilityLabel("OP/ED")
 
                     Button {
                         ShelfHaptics.impact(.light)
@@ -1912,6 +1943,8 @@ struct PlayerView: View {
                     } label: {
                         Label("Серии", systemImage: "list.bullet")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Выбор серии")
@@ -1938,7 +1971,7 @@ struct PlayerView: View {
                         .accessibilityLabel("Следующая серия")
                     }
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 14)
                 .padding(.vertical, 11)
                 .shelfGlass(.regular, in: Capsule())
             }
