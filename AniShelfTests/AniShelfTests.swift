@@ -678,6 +678,124 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(reloaded.resolvedDub(for: persisted).id, "kodik-739")
     }
 
+    // MARK: - BRAIN-NOTE-9 & BRAIN-NOTE-10 Unit Tests
+
+    @MainActor
+    func testAutoInferEarlierWatchedEpisodesPreservesExistingTimestamps() {
+        let testFile = "library-infer-\(UUID().uuidString).json"
+        let fileURL = DiskStore.directory.appendingPathComponent(testFile)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let eps = (1...5).map { makeEpisode(id: "inf-\($0)", ordinal: Double($0)) }
+        let anime = makeAnime(id: 9999, episodes: eps)
+        let store = LibraryStore(storageName: testFile, startICloudSync: false)
+        store.subscribe(anime)
+
+        // Mark ep 1 watched first and record its original timestamp
+        store.markWatched(eps[0], in: anime)
+        let originalEp1CompletedAt = store.progress[eps[0].id]?.completedAt
+
+        // Complete ep 4 -> ep 2 & ep 3 should be auto-inferred as watched, ep 1 keeps original completedAt, ep 5 unwatched
+        store.markWatched(eps[3], in: anime)
+        XCTAssertEqual(store.progress[eps[0].id]?.completed, true)
+        XCTAssertEqual(store.progress[eps[0].id]?.completedAt, originalEp1CompletedAt)
+        XCTAssertEqual(store.progress[eps[1].id]?.completed, true)
+        XCTAssertEqual(store.progress[eps[2].id]?.completed, true)
+        XCTAssertEqual(store.progress[eps[3].id]?.completed, true)
+        XCTAssertNil(store.progress[eps[4].id])
+    }
+
+    func testWatchTimestampFormatterTodayYesterdayAndInProgress() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 21, minute: 30))!
+        let todayWatch = cal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 20, minute: 15))!
+        let yesterdayWatch = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 18, minute: 5))!
+
+        let completedToday = PlaybackProgress(seconds: 1400, duration: 1400, completed: true, completedAt: todayWatch, updatedAt: todayWatch)
+        XCTAssertEqual(WatchTimestampFormatter.label(for: completedToday, now: now, calendar: cal), "Просмотрено · сегодня, 20:15")
+
+        let completedYesterday = PlaybackProgress(seconds: 1400, duration: 1400, completed: true, completedAt: yesterdayWatch, updatedAt: yesterdayWatch)
+        XCTAssertEqual(WatchTimestampFormatter.label(for: completedYesterday, now: now, calendar: cal), "Просмотрено · вчера, 18:05")
+
+        let inProgress = PlaybackProgress(seconds: 500, duration: 1400, completed: false, completedAt: nil, updatedAt: todayWatch)
+        XCTAssertEqual(WatchTimestampFormatter.label(for: inProgress, now: now, calendar: cal), "Смотрели · сегодня, 20:15")
+    }
+
+    func testAniSkipParsingAndSkipTimingsResolutionPriority() {
+        let json = """
+        {
+          "found": true,
+          "results": [
+            { "interval": { "startTime": 10.958, "endTime": 130.333 }, "skipType": "op" },
+            { "interval": { "startTime": 1320.0, "endTime": 1410.0 }, "skipType": "ed" }
+          ]
+        }
+        """
+        let aniSkip = AniSkipService.parseResponse(data: Data(json.utf8))
+        XCTAssertEqual(aniSkip.opening?.start, 10.958)
+        XCTAssertEqual(aniSkip.opening?.stop, 130.333)
+        XCTAssertEqual(aniSkip.ending?.start, 1320.0)
+        XCTAssertEqual(aniSkip.ending?.stop, 1410.0)
+
+        let srcOp = SkipInterval(start: 45, stop: 125)
+        let dubOverride = CustomSkipOverride(opening: SkipInterval(start: 20, stop: 110), ending: nil)
+        let epOverride = CustomSkipOverride(opening: SkipInterval(start: 15, stop: 105), ending: nil)
+
+        // Priority 1: manual episode override wins over dub, AniSkip, source
+        let r1 = SkipTimingsResolver.resolve(episodeOverride: epOverride, dubOverride: dubOverride, aniSkip: aniSkip, sourceOpening: srcOp, sourceEnding: nil)
+        XCTAssertEqual(r1.opening?.start, 15)
+        XCTAssertEqual(r1.openingSource, .manualEpisode)
+        XCTAssertEqual(r1.ending?.start, 1320.0)
+        XCTAssertEqual(r1.endingSource, .aniSkip)
+
+        // Priority 2: manual dub override wins over AniSkip and source
+        let r2 = SkipTimingsResolver.resolve(episodeOverride: nil, dubOverride: dubOverride, aniSkip: aniSkip, sourceOpening: srcOp, sourceEnding: nil)
+        XCTAssertEqual(r2.opening?.start, 20)
+        XCTAssertEqual(r2.openingSource, .manualDub)
+
+        // Priority 3: AniSkip wins over source
+        let r3 = SkipTimingsResolver.resolve(episodeOverride: nil, dubOverride: nil, aniSkip: aniSkip, sourceOpening: srcOp, sourceEnding: nil)
+        XCTAssertEqual(r3.opening?.start, 10.958)
+        XCTAssertEqual(r3.openingSource, .aniSkip)
+
+        // Priority 4: source fallback when AniSkip is nil
+        let r4 = SkipTimingsResolver.resolve(episodeOverride: nil, dubOverride: nil, aniSkip: nil, sourceOpening: srcOp, sourceEnding: nil)
+        XCTAssertEqual(r4.opening?.start, 45)
+        XCTAssertEqual(r4.openingSource, .source)
+
+        // API allowlist includes api.aniskip.com
+        XCTAssertNotNil(URLPolicy.remote("https://api.aniskip.com/v2/skip-times/21/1070?types=op&types=ed&episodeLength=0", kind: .api))
+    }
+
+    func testPlaybackRecoveryGuardBoundedRetriesAndHealthyReset() {
+        var guardState = PlaybackRecoveryGuard(maxAttempts: 3)
+
+        let a1 = guardState.requestRecovery(currentTime: 425.5)
+        XCTAssertTrue(a1.shouldRetry)
+        XCTAssertEqual(a1.resumeTime, 425.5)
+        XCTAssertEqual(a1.attemptNumber, 1)
+
+        let a2 = guardState.requestRecovery(currentTime: Double.nan)
+        XCTAssertTrue(a2.shouldRetry)
+        XCTAssertEqual(a2.resumeTime, 425.5) // preserves last valid resume time
+        XCTAssertEqual(a2.attemptNumber, 2)
+
+        let a3 = guardState.requestRecovery(currentTime: 426.0)
+        XCTAssertTrue(a3.shouldRetry)
+        XCTAssertEqual(a3.attemptNumber, 3)
+
+        let a4 = guardState.requestRecovery(currentTime: 426.0)
+        XCTAssertFalse(a4.shouldRetry)
+
+        // Returning to healthy playback resets retry counter
+        guardState.markPlaybackHealthy()
+        let afterHealthy = guardState.requestRecovery(currentTime: 510.0)
+        XCTAssertTrue(afterHealthy.shouldRetry)
+        XCTAssertEqual(afterHealthy.attemptNumber, 1)
+        XCTAssertEqual(afterHealthy.resumeTime, 510.0)
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

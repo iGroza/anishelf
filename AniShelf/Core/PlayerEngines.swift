@@ -145,3 +145,33 @@ enum LongPressSpeedEngine {
         return steps[index]
     }
 }
+
+/// Bounded automatic recovery guard for HLS stalls, expiring Kodik URLs, and background interruptions.
+struct PlaybackRecoveryGuard: Equatable {
+    let maxAttempts: Int
+    private(set) var attempts: Int = 0
+    private(set) var lastResumeTime: Double = 0
+
+    init(maxAttempts: Int = 3) {
+        self.maxAttempts = max(1, maxAttempts)
+    }
+
+    mutating func requestRecovery(currentTime: Double) -> (shouldRetry: Bool, resumeTime: Double, attemptNumber: Int) {
+        let safeTime = (currentTime.isFinite && currentTime >= 0) ? currentTime : lastResumeTime
+        lastResumeTime = safeTime
+        guard attempts < maxAttempts else {
+            return (false, safeTime, attempts)
+        }
+        attempts += 1
+        return (true, safeTime, attempts)
+    }
+
+    mutating func markPlaybackHealthy() {
+        attempts = 0
+    }
+
+    mutating func resetForNewEpisode() {
+        attempts = 0
+        lastResumeTime = 0
+    }
+}

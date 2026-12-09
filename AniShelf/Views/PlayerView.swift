@@ -25,7 +25,7 @@ struct MultiTapBubbleState: Equatable {
 
 @MainActor
 final class PlaybackController: NSObject, ObservableObject {
-    let anime: Anime
+    @Published var anime: Anime
     let player = AVPlayer()
 
     @Published var episode: Episode
@@ -36,6 +36,7 @@ final class PlaybackController: NSObject, ObservableObject {
     @Published var rate: Float = 1.0
     @Published var isOffline = false
     @Published var isResolvingStream = false
+    @Published var isStalled = false
     @Published var isPlaying = false
     @Published var isItemReady = false
     @Published var isSeeking = false
@@ -50,6 +51,12 @@ final class PlaybackController: NSObject, ObservableObject {
     @Published var skippedOpeningUndoTarget: Double?
     @Published var longPressScrub: LongPressScrubState?
     @Published var multiTapBubble: MultiTapBubbleState?
+    @Published var resolvedTimings = ResolvedSkipTimings(
+        opening: nil,
+        ending: nil,
+        openingSource: .none,
+        endingSource: .none
+    )
 
     @Published var isPiPSupported = false
     @Published var isPiPPossible = false
@@ -59,6 +66,9 @@ final class PlaybackController: NSObject, ObservableObject {
     private var pipPossibleObservation: NSKeyValueObservation?
     private var timeObserver: Any?
     private var endedObserver: NSObjectProtocol?
+    private var stalledObserver: NSObjectProtocol?
+    private var failedToEndObserver: NSObjectProtocol?
+    private var audioInterruptionObserver: NSObjectProtocol?
     private var itemStatusObservation: NSKeyValueObservation?
     private var rateObservation: NSKeyValueObservation?
     private var lastSaved = Date.distantPast
@@ -70,12 +80,20 @@ final class PlaybackController: NSObject, ObservableObject {
     private var reverseScrubTask: Task<Void, Never>?
     private var singleTapTask: Task<Void, Never>?
     private var multiTapResetTask: Task<Void, Never>?
+    private var stallWatchdogTask: Task<Void, Never>?
+    private var recoveryTask: Task<Void, Never>?
+    private var aniSkipTask: Task<Void, Never>?
+    private var dubsFetchTask: Task<Void, Never>?
 
     private var previousObservedTime: Double?
-
     private var currentTapSide: PlayerSeekSide?
     private var currentTapCount = 0
     private var wasPlayingBeforeLongPress = false
+    private var wasPlayingBeforeInterruption = false
+    private var recoveryGuard = PlaybackRecoveryGuard(maxAttempts: 3)
+    private var sourceOpening: SkipInterval?
+    private var sourceEnding: SkipInterval?
+    private var aniSkipResult: AniSkipResult?
 
     private var autoSkippedOpeningEpisodeID: String?
     private var autoTriggeredEndingEpisodeID: String?
@@ -168,20 +186,174 @@ final class PlaybackController: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Playback Lifecycle
+    // MARK: - Playback Lifecycle, Dub Switching, AniSkip & Recovery
 
-    func start(at position: Double? = nil) {
+    func ensureDubsLoaded() {
+        guard anime.availableDubs.count <= 1,
+              let shikiID = anime.shikimori?.id,
+              dubsFetchTask == nil else { return }
+        dubsFetchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let kodikDubs = await KodikService.shared.fetchDubTracks(shikimoriID: shikiID)
+            guard !Task.isCancelled, !kodikDubs.isEmpty else { return }
+            let baseTrack = DubTrack(
+                id: "aniliberty-default",
+                title: "AniLibria",
+                source: "AniLiberty",
+                episodes: self.anime.sortedEpisodes
+            )
+            var updated = self.anime
+            updated.dubs = [baseTrack] + kodikDubs
+            self.anime = updated
+            LibraryStore.shared.updateAnime(updated)
+        }
+    }
+
+    func switchDub(_ dub: DubTrack) {
+        let currentPos = player.currentTime().seconds
+        let currentOrd = episode.ordinal
+        save()
+        LibraryStore.shared.setPreferredDub(dub.id, for: anime.id)
+        let targetEpisodes = dub.sortedEpisodes
+        guard !targetEpisodes.isEmpty else { return }
+
+        if let exact = targetEpisodes.first(where: { abs($0.ordinal - currentOrd) < 0.001 }) {
+            let resume = (currentPos.isFinite && currentPos > 0) ? currentPos : 0
+            selectEpisode(exact, at: resume)
+            showFeedback("Озвучка: \(dub.title)")
+        } else if let closest = targetEpisodes.min(by: { abs($0.ordinal - currentOrd) < abs($1.ordinal - currentOrd) }) {
+            selectEpisode(closest, at: 0)
+            showFeedback("\(dub.title) · \(closest.title)")
+        }
+    }
+
+    func refreshResolvedTimings() {
+        let currentDubID = LibraryStore.shared.resolvedDub(for: anime).id
+        let epOverride = LibraryStore.shared.episodeSkipOverride(for: episode.id)
+        let dubOverride = LibraryStore.shared.dubSkipOverride(animeID: anime.id, dubID: currentDubID)
+        let resolved = SkipTimingsResolver.resolve(
+            episodeOverride: epOverride,
+            dubOverride: dubOverride,
+            aniSkip: aniSkipResult,
+            sourceOpening: sourceOpening,
+            sourceEnding: sourceEnding
+        )
+        resolvedTimings = resolved
+        episode.opening = resolved.opening
+        episode.ending = resolved.ending
+    }
+
+    func applyManualSkipOverride(_ override: CustomSkipOverride, forDub: Bool) {
+        let currentDubID = LibraryStore.shared.resolvedDub(for: anime).id
+        if forDub {
+            LibraryStore.shared.setDubSkipOverride(override, animeID: anime.id, dubID: currentDubID)
+        } else {
+            LibraryStore.shared.setEpisodeSkipOverride(override, for: episode.id)
+        }
+        autoSkippedOpeningEpisodeID = nil
+        autoTriggeredEndingEpisodeID = nil
+        refreshResolvedTimings()
+        showFeedback("Тайминги сохранены")
+    }
+
+    func clearManualSkipOverride(forDub: Bool) {
+        let currentDubID = LibraryStore.shared.resolvedDub(for: anime).id
+        if forDub {
+            LibraryStore.shared.setDubSkipOverride(nil, animeID: anime.id, dubID: currentDubID)
+        } else {
+            LibraryStore.shared.setEpisodeSkipOverride(nil, for: episode.id)
+        }
+        autoSkippedOpeningEpisodeID = nil
+        autoTriggeredEndingEpisodeID = nil
+        refreshResolvedTimings()
+        showFeedback("Тайминги сброшены")
+    }
+
+    private func fetchAniSkipForCurrentEpisode(token: UUID) {
+        aniSkipTask?.cancel()
+        aniSkipResult = nil
+        guard let malID = anime.effectiveMalID else { return }
+        let epNum = Int(episode.ordinal.rounded())
+        guard epNum > 0 else { return }
+        aniSkipTask = Task { @MainActor [weak self] in
+            let result = await AniSkipService.shared.fetchSkipTimes(malID: malID, episodeNumber: epNum)
+            guard let self, !Task.isCancelled, token == self.generation else { return }
+            self.aniSkipResult = result
+            self.refreshResolvedTimings()
+        }
+    }
+
+    func forceReloadStream() {
+        let currentPos = player.currentTime().seconds
+        let resume = (currentPos.isFinite && currentPos > 0) ? currentPos : time
+        recoveryGuard.resetForNewEpisode()
+        start(at: resume, isRecovery: true)
+    }
+
+    func handleForegroundReturn() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        #endif
+        if player.currentItem?.status == .failed || isStalled {
+            attemptAutomaticRecovery(reason: "Поток прервался в фоне")
+        } else if isPlaying && player.timeControlStatus == .paused {
+            player.playImmediately(atRate: rate)
+        }
+    }
+
+    private func attemptAutomaticRecovery(reason: String) {
+        guard !isOffline else {
+            error = reason
+            return
+        }
+        let currentPos = player.currentTime().seconds
+        let effectiveTime = (currentPos.isFinite && currentPos > 0) ? currentPos : time
+        let decision = recoveryGuard.requestRecovery(currentTime: effectiveTime)
+        guard decision.shouldRetry else {
+            isStalled = false
+            isResolvingStream = false
+            error = "\(reason). Нажмите «Перезагрузить поток»."
+            return
+        }
+
+        recoveryTask?.cancel()
+        isResolvingStream = true
+        isStalled = false
+        let token = generation
+        recoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard let self, !Task.isCancelled, token == self.generation else { return }
+            self.start(at: decision.resumeTime, isRecovery: true)
+        }
+    }
+
+    func start(at position: Double? = nil, isRecovery: Bool = false) {
         error = nil
         cancelAutoPlayCountdown()
         stopLongPressScrub()
         detachObservers()
         undoToastTask?.cancel()
+        stallWatchdogTask?.cancel()
+        recoveryTask?.cancel()
         skippedOpeningUndoTarget = nil
         isItemReady = false
         isSeeking = false
+        isStalled = false
         previousObservedTime = nil
+        if !isRecovery {
+            recoveryGuard.resetForNewEpisode()
+            sourceOpening = episode.opening
+            sourceEnding = episode.ending
+        }
         generation = UUID()
         let token = generation
+
+        ensureDubsLoaded()
+        refreshResolvedTimings()
+        if !isRecovery {
+            fetchAniSkipForCurrentEpisode(token: token)
+        }
 
         let local = DownloadManager.shared.localURL(episodeID: episode.id)
         isOffline = local != nil
@@ -200,12 +372,13 @@ final class PlaybackController: NSObject, ObservableObject {
                     )
                     guard token == self.generation else { return }
                     self.isResolvingStream = false
-                    if self.episode.opening == nil, let op = resolved.opening {
-                        self.episode.opening = op
+                    if self.sourceOpening == nil, let op = resolved.opening {
+                        self.sourceOpening = op
                     }
-                    if self.episode.ending == nil, let ed = resolved.ending {
-                        self.episode.ending = ed
+                    if self.sourceEnding == nil, let ed = resolved.ending {
+                        self.sourceEnding = ed
                     }
+                    self.refreshResolvedTimings()
                     self.beginPlayback(url: resolved.url, position: position, token: token)
                 } catch {
                     guard token == self.generation else { return }
@@ -239,7 +412,8 @@ final class PlaybackController: NSObject, ObservableObject {
                     self.updateNowPlayingInfo()
                 } else if item.status == .failed {
                     self.isItemReady = false
-                    self.error = item.error?.localizedDescription ?? "Не удалось открыть видео."
+                    let msg = item.error?.localizedDescription ?? "Не удалось открыть видео."
+                    self.attemptAutomaticRecovery(reason: msg)
                 }
             }
         }
@@ -253,6 +427,9 @@ final class PlaybackController: NSObject, ObservableObject {
                 }
                 self.isPlaying = playing
                 if playing {
+                    self.isStalled = false
+                    self.stallWatchdogTask?.cancel()
+                    self.recoveryGuard.markPlaybackHealthy()
                     self.scheduleControlsAutoHide()
                 } else {
                     self.autoHideControlsTask?.cancel()
@@ -306,6 +483,64 @@ final class PlaybackController: NSObject, ObservableObject {
                 self.handleEpisodeFinished()
             }
         }
+
+        stalledObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, token == self.generation else { return }
+                self.isStalled = true
+                self.stallWatchdogTask?.cancel()
+                self.stallWatchdogTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(6))
+                    guard let self, !Task.isCancelled, token == self.generation, self.isStalled else { return }
+                    self.attemptAutomaticRecovery(reason: "Поток остановился")
+                }
+            }
+        }
+
+        failedToEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] notification in
+            Task { @MainActor in
+                guard let self, token == self.generation else { return }
+                let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                self.attemptAutomaticRecovery(reason: err?.localizedDescription ?? "Ошибка воспроизведения")
+            }
+        }
+
+        #if os(iOS)
+        audioInterruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            Task { @MainActor in
+                guard let self, token == self.generation,
+                      let typeValue = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
+                switch type {
+                case .began:
+                    self.wasPlayingBeforeInterruption = self.isPlaying
+                    self.player.pause()
+                    self.save()
+                case .ended:
+                    let optionsValue = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                    let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+                    if options.contains(.shouldResume) && self.wasPlayingBeforeInterruption {
+                        try? AVAudioSession.sharedInstance().setActive(true)
+                        self.player.playImmediately(atRate: self.rate)
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
+        #endif
 
         #if os(iOS)
         do {
@@ -581,7 +816,8 @@ final class PlaybackController: NSObject, ObservableObject {
             episodeID: episode.id,
             seconds: currentSeconds,
             duration: itemDuration,
-            completed: completed || nearEnd
+            completed: completed || nearEnd,
+            inAnime: anime
         )
         lastSaved = Date()
     }
@@ -633,7 +869,7 @@ final class PlaybackController: NSObject, ObservableObject {
         selectEpisode(previous)
     }
 
-    func selectEpisode(_ target: Episode) {
+    func selectEpisode(_ target: Episode, at position: Double? = nil) {
         guard target.id != episode.id else { return }
         cancelAutoPlayCountdown()
         save()
@@ -642,7 +878,7 @@ final class PlaybackController: NSObject, ObservableObject {
         duration = 0
         autoSkippedOpeningEpisodeID = nil
         autoTriggeredEndingEpisodeID = nil
-        start()
+        start(at: position)
     }
 
     func changeQuality(_ newQuality: VideoQuality) {
@@ -715,7 +951,16 @@ final class PlaybackController: NSObject, ObservableObject {
         stopLongPressScrub()
         resetMultiTap()
         feedbackTask?.cancel()
+        undoToastTask?.cancel()
         autoHideControlsTask?.cancel()
+        stallWatchdogTask?.cancel()
+        recoveryTask?.cancel()
+        aniSkipTask?.cancel()
+        dubsFetchTask?.cancel()
+        isSeeking = false
+        isResolvingStream = false
+        isStalled = false
+        isItemReady = false
         generation = UUID()
         if !isPiPActive {
             player.pause()
@@ -734,6 +979,18 @@ final class PlaybackController: NSObject, ObservableObject {
         if let endedObserver {
             NotificationCenter.default.removeObserver(endedObserver)
             self.endedObserver = nil
+        }
+        if let stalledObserver {
+            NotificationCenter.default.removeObserver(stalledObserver)
+            self.stalledObserver = nil
+        }
+        if let failedToEndObserver {
+            NotificationCenter.default.removeObserver(failedToEndObserver)
+            self.failedToEndObserver = nil
+        }
+        if let audioInterruptionObserver {
+            NotificationCenter.default.removeObserver(audioInterruptionObserver)
+            self.audioInterruptionObserver = nil
         }
         itemStatusObservation = nil
         rateObservation = nil
@@ -1041,6 +1298,7 @@ struct PlayerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var playback: PlaybackController
     @State private var showEpisodePicker = false
+    @State private var showSkipEditor = false
 
     private let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
@@ -1199,6 +1457,28 @@ struct PlayerView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
+            // Stalled stream HUD with manual reload option.
+            if playback.isStalled && !playback.isResolvingStream && playback.error == nil {
+                VStack {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("Буферизация…")
+                            .font(.caption.weight(.semibold))
+                        Button("Перезагрузить") {
+                            playback.forceReloadStream()
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(ShelfStyle.accent)
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .shelfGlass(.regular, in: Capsule())
+                    .padding(.top, playback.controlsVisible ? 64 : 18)
+                    Spacer()
+                }
+            }
+
             // Resolving tokenized stream HUD (Kodik).
             if playback.isResolvingStream {
                 ProgressView("Загружаем поток…")
@@ -1215,8 +1495,8 @@ struct PlayerView: View {
                         .foregroundStyle(.orange)
                     Text(error)
                         .multilineTextAlignment(.center)
-                    Button("Повторить") {
-                        playback.start(at: playback.time)
+                    Button("Перезагрузить поток") {
+                        playback.forceReloadStream()
                     }
                     .shelfGlassButton(prominent: true)
                     .tint(ShelfStyle.accent)
@@ -1254,6 +1534,9 @@ struct PlayerView: View {
                     playback.selectEpisode(selected)
                     showEpisodePicker = false
                 },
+                onSelectDub: { dub in
+                    playback.switchDub(dub)
+                },
                 onDismiss: {
                     showEpisodePicker = false
                 }
@@ -1262,6 +1545,16 @@ struct PlayerView: View {
             .presentationDragIndicator(.visible)
             #if os(macOS)
             .frame(minWidth: 520, minHeight: 540)
+            #endif
+        }
+        .sheet(isPresented: $showSkipEditor) {
+            SkipTimingsEditorSheet(playback: playback) {
+                showSkipEditor = false
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+            #if os(macOS)
+            .frame(minWidth: 460, minHeight: 520)
             #endif
         }
         .onDisappear { playback.stop() }
@@ -1292,7 +1585,11 @@ struct PlayerView: View {
             }
         }
         .onChange(of: scenePhase) { _, value in
-            if value != .active { playback.save() }
+            if value != .active {
+                playback.save()
+            } else {
+                playback.handleForegroundReturn()
+            }
         }
         #if os(macOS)
         .focusable()
@@ -1399,6 +1696,10 @@ struct PlayerView: View {
                 .padding(.vertical, 8)
                 .shelfGlass(.regular, in: Capsule())
 
+                DubSwitcherPill(anime: playback.anime) { dub in
+                    playback.switchDub(dub)
+                }
+
                 if playback.isPiPSupported {
                     Button {
                         ShelfHaptics.impact(.light)
@@ -1473,24 +1774,50 @@ struct PlayerView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.9))
 
-                Slider(
-                    value: Binding(
-                        get: { playback.isScrubbingTimeline ? playback.scrubPreviewTime : playback.time },
-                        set: { playback.scrubPreviewTime = $0 }
-                    ),
-                    in: 0...max(playback.duration, 1),
-                    onEditingChanged: { editing in
-                        playback.isScrubbingTimeline = editing
-                        if editing {
-                            playback.controlsVisible = true
-                        } else {
-                            playback.seek(playback.scrubPreviewTime)
-                            playback.scheduleControlsAutoHide()
+                ZStack(alignment: .leading) {
+                    // Subtle OP (teal) and ED (orange) skip-zone markers along the timeline.
+                    if playback.duration > 0 {
+                        GeometryReader { geo in
+                            if let op = playback.resolvedTimings.opening?.validRange {
+                                let x = CGFloat(op.start / playback.duration) * geo.size.width
+                                let w = max(4, CGFloat((op.stop - op.start) / playback.duration) * geo.size.width)
+                                Capsule()
+                                    .fill(ShelfStyle.accent.opacity(0.45))
+                                    .frame(width: min(w, geo.size.width - x), height: 5)
+                                    .offset(x: x, y: (geo.size.height - 5) / 2)
+                            }
+                            if let ed = playback.resolvedTimings.ending, let edStart = ed.start, edStart < playback.duration {
+                                let edStop = min(ed.stop ?? playback.duration, playback.duration)
+                                let x = CGFloat(edStart / playback.duration) * geo.size.width
+                                let w = max(4, CGFloat(max(0, edStop - edStart) / playback.duration) * geo.size.width)
+                                Capsule()
+                                    .fill(Color.orange.opacity(0.45))
+                                    .frame(width: min(w, geo.size.width - x), height: 5)
+                                    .offset(x: x, y: (geo.size.height - 5) / 2)
+                            }
                         }
+                        .allowsHitTesting(false)
                     }
-                )
-                .tint(ShelfStyle.accent)
-                .accessibilityLabel("Позиция воспроизведения")
+
+                    Slider(
+                        value: Binding(
+                            get: { playback.isScrubbingTimeline ? playback.scrubPreviewTime : playback.time },
+                            set: { playback.scrubPreviewTime = $0 }
+                        ),
+                        in: 0...max(playback.duration, 1),
+                        onEditingChanged: { editing in
+                            playback.isScrubbingTimeline = editing
+                            if editing {
+                                playback.controlsVisible = true
+                            } else {
+                                playback.seek(playback.scrubPreviewTime)
+                                playback.scheduleControlsAutoHide()
+                            }
+                        }
+                    )
+                    .tint(ShelfStyle.accent)
+                    .accessibilityLabel("Позиция воспроизведения")
+                }
 
                 Text(formatTime(playback.duration))
                     .font(.caption.monospacedDigit())
@@ -1568,6 +1895,16 @@ struct PlayerView: View {
                     #endif
 
                     Spacer(minLength: 4)
+
+                    Button {
+                        ShelfHaptics.impact(.light)
+                        showSkipEditor = true
+                    } label: {
+                        Label("OP/ED", systemImage: "slider.horizontal.3")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Настроить тайминги OP и ED")
 
                     Button {
                         ShelfHaptics.impact(.light)
