@@ -606,4 +606,171 @@ extension View {
             }
         }
     }
+
+    func animeCardContextMenu(for anime: Anime) -> some View {
+        modifier(AnimeCardContextMenuModifier(anime: anime))
+    }
+}
+
+private struct AnimeCardContextMenuModifier: ViewModifier {
+    let anime: Anime
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var downloads: DownloadManager
+
+    private var resolvedAnime: Anime {
+        library.subscriptions.first(where: { $0.id == anime.id })?.anime ?? anime
+    }
+
+    private var hasDownloads: Bool {
+        downloads.records.contains(where: { $0.anime.id == anime.id })
+    }
+
+    private var isSubscribed: Bool {
+        library.isSubscribed(anime.id)
+    }
+
+    private var isMuted: Bool {
+        library.isNotificationsMuted(for: anime.id)
+    }
+
+    private var nextEpisodePreview: Episode? {
+        let remaining = DownloadPlanner.remainingEpisodesInOrder(
+            anime: resolvedAnime,
+            progress: library.progress,
+            preferredDubID: library.preferredDubByAnime[anime.id]
+        )
+        return remaining.first ?? library.resolvedDub(for: resolvedAnime).sortedEpisodes.first
+    }
+
+    func body(content: Content) -> some View {
+        content.contextMenu {
+            Button {
+                ShelfHaptics.impact(.light)
+                Task { await playNextEpisode() }
+            } label: {
+                if let next = nextEpisodePreview {
+                    let ord = Episode.formatOrdinal(next.ordinal)
+                    Label(
+                        L10n.t("Смотреть: Серия \(ord)", "Play: Episode \(ord)"),
+                        systemImage: "play.fill"
+                    )
+                } else {
+                    Label(L10n.t("Продолжить просмотр", "Continue Watching"), systemImage: "play.fill")
+                }
+            }
+
+            Divider()
+
+            Button {
+                ShelfHaptics.impact(.medium)
+                Task { await downloadRemaining(all: true) }
+            } label: {
+                Label(
+                    L10n.t("Скачать все оставшиеся серии", "Download All Remaining Episodes"),
+                    systemImage: "arrow.down.circle.fill"
+                )
+            }
+
+            Button {
+                ShelfHaptics.impact(.light)
+                Task { await downloadRemaining(all: false) }
+            } label: {
+                Label(
+                    L10n.t("Скачать следующую серию", "Download Next Episode"),
+                    systemImage: "arrow.down.circle"
+                )
+            }
+
+            Divider()
+
+            if isSubscribed {
+                Button {
+                    ShelfHaptics.impact(.light)
+                    library.toggleNotificationsMuted(for: anime.id)
+                } label: {
+                    Label(
+                        isMuted
+                            ? L10n.t("Включить уведомления", "Enable Notifications")
+                            : L10n.t("Отключить уведомления", "Mute Notifications"),
+                        systemImage: isMuted ? "bell.fill" : "bell.slash"
+                    )
+                }
+
+                Button(role: .destructive) {
+                    ShelfHaptics.impact(.light)
+                    library.unsubscribe(anime.id)
+                    downloads.cancelAutomatic(animeID: anime.id)
+                } label: {
+                    Label(L10n.t("Убрать с полки", "Remove from Shelf"), systemImage: "minus.circle")
+                }
+            } else {
+                Button {
+                    ShelfHaptics.success()
+                    Task { await addToShelf() }
+                } label: {
+                    Label(L10n.t("Добавить на полку", "Add to Shelf"), systemImage: "plus.circle")
+                }
+            }
+
+            if hasDownloads {
+                Divider()
+                Button(role: .destructive) {
+                    ShelfHaptics.impact(.medium)
+                    downloads.removeAll(forAnimeID: anime.id)
+                } label: {
+                    Label(L10n.t("Удалить загрузки", "Remove Offline Downloads"), systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func loadFullAnimeIfNeeded() async -> Anime {
+        let local = resolvedAnime
+        if !library.resolvedDub(for: local).sortedEpisodes.isEmpty {
+            return local
+        }
+        if let fetched = try? await AnimeAPI.shared.detail(id: anime.id) {
+            return fetched
+        }
+        return local
+    }
+
+    @MainActor
+    private func playNextEpisode() async {
+        let full = await loadFullAnimeIfNeeded()
+        let remaining = DownloadPlanner.remainingEpisodesInOrder(
+            anime: full,
+            progress: library.progress,
+            preferredDubID: library.preferredDubByAnime[full.id]
+        )
+        let target = remaining.first ?? library.resolvedDub(for: full).sortedEpisodes.first
+        guard let target else { return }
+        PlaybackSession.shared.play(PlaybackSelection(anime: full, episode: target))
+    }
+
+    @MainActor
+    private func downloadRemaining(all: Bool) async {
+        let full = await loadFullAnimeIfNeeded()
+        let alreadyDownloaded = Set(
+            downloads.records
+                .filter { $0.anime.id == full.id && ($0.status == .completed || $0.status == .downloading || $0.status == .queued) }
+                .map(\.id)
+        )
+        let remaining = DownloadPlanner.remainingEpisodesInOrder(
+            anime: full,
+            progress: library.progress,
+            preferredDubID: library.preferredDubByAnime[full.id],
+            alreadyDownloadedIDs: alreadyDownloaded
+        )
+        guard !remaining.isEmpty else { return }
+        let batch = all ? remaining : [remaining[0]]
+        downloads.enqueueBatch(anime: full, episodes: batch, automatic: false)
+    }
+
+    @MainActor
+    private func addToShelf() async {
+        let full = await loadFullAnimeIfNeeded()
+        library.subscribe(full)
+    }
 }

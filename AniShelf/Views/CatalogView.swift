@@ -227,6 +227,7 @@ struct CatalogView: View {
                     AnimeCard(anime: anime)
                 }
                 .buttonStyle(.plain)
+                .animeCardContextMenu(for: anime)
             }
         }
         if let error = model.error {
@@ -276,6 +277,7 @@ struct CatalogView: View {
                                 AnimeCard(anime: entry.release)
                             }
                             .buttonStyle(.plain)
+                            .animeCardContextMenu(for: entry.release)
                         }
                     }
                 }

@@ -10,6 +10,7 @@ actor AniSkipService {
 
     private let session: URLSession
     private var rawCache: [String: Data] = [:]
+    private var missCache: Set<String> = []
     private let maxBytes = 512 * 1024
 
     init() {
@@ -20,20 +21,68 @@ actor AniSkipService {
         session = URLSession(configuration: config)
     }
 
-    func fetchSkipTimes(malID: Int, episodeNumber: Int, episodeDuration: Double = 0) async -> AniSkipResult? {
+    nonisolated static func neighborSearchOrder(for episodeNumber: Int) -> [Int] {
+        [episodeNumber - 1, episodeNumber + 1, episodeNumber - 2, episodeNumber + 2]
+            .filter { $0 > 0 }
+    }
+
+    func fetchSkipTimes(
+        malID: Int,
+        episodeNumber: Int,
+        episodeDuration: Double = 0,
+        allowNeighborFallback: Bool = true
+    ) async -> AniSkipResult? {
         guard malID > 0, episodeNumber > 0 else { return nil }
+
+        let primary = await fetchSingleEpisode(malID: malID, episodeNumber: episodeNumber, episodeDuration: episodeDuration)
+        if !allowNeighborFallback || (primary?.opening != nil && primary?.ending != nil) {
+            return primary
+        }
+
+        // Smart neighboring-episode fallback: when episode N returns 404 or lacks OP (e.g. One Piece ep 299),
+        // probe nearest neighbors [N-1, N+1, N-2, N+2] and borrow valid OP/ED timings within duration.
+        var neighborResults: [AniSkipResult?] = []
+        for neighbor in Self.neighborSearchOrder(for: episodeNumber) {
+            if Task.isCancelled { break }
+            let result = await fetchSingleEpisode(malID: malID, episodeNumber: neighbor, episodeDuration: episodeDuration)
+            neighborResults.append(result)
+            let merged = Self.resolveWithNeighborFallback(
+                primary: primary,
+                neighbors: neighborResults,
+                maxDuration: episodeDuration
+            )
+            if merged?.opening != nil {
+                return merged
+            }
+        }
+
+        return Self.resolveWithNeighborFallback(
+            primary: primary,
+            neighbors: neighborResults,
+            maxDuration: episodeDuration
+        )
+    }
+
+    private func fetchSingleEpisode(malID: Int, episodeNumber: Int, episodeDuration: Double) async -> AniSkipResult? {
         let key = "\(malID)-\(episodeNumber)"
         if let cachedData = rawCache[key] {
             return Self.parseResponse(data: cachedData, targetDuration: episodeDuration)
         }
+        if missCache.contains(key) {
+            return nil
+        }
 
-        let urlString = "https://api.aniskip.com/v2/skip-times/\(malID)/\(episodeNumber)?types=op&types=ed&episodeLength=0"
+        let urlString = "https://api.aniskip.com/v2/skip-times/\(malID)/\(episodeNumber)?types=op&types=ed&types=mixed-op&types=mixed-ed&types=recap&episodeLength=0"
         guard let url = URLPolicy.remote(urlString, kind: .api) else { return nil }
 
         do {
             let (bytes, response) = try await session.bytes(from: url)
-            guard let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
+            guard let http = response as? HTTPURLResponse else { return nil }
+            if http.statusCode == 404 {
+                missCache.insert(key)
+                return nil
+            }
+            guard (200...299).contains(http.statusCode),
                   response.expectedContentLength <= Int64(maxBytes) else {
                 return nil
             }
@@ -48,6 +97,37 @@ actor AniSkipService {
         } catch {
             return nil
         }
+    }
+
+    nonisolated static func resolveWithNeighborFallback(
+        primary: AniSkipResult?,
+        neighbors: [AniSkipResult?],
+        maxDuration: Double = 0
+    ) -> AniSkipResult? {
+        let hasDuration = maxDuration.isFinite && maxDuration > 0
+        func isValid(_ interval: SkipInterval?) -> Bool {
+            guard let range = interval?.validRange else { return false }
+            if hasDuration {
+                return range.start < maxDuration && range.stop <= maxDuration + 5
+            }
+            return true
+        }
+
+        var opening = isValid(primary?.opening) ? primary?.opening : nil
+        var ending = isValid(primary?.ending) ? primary?.ending : nil
+
+        for neighbor in neighbors {
+            if opening == nil, let cand = neighbor?.opening, isValid(cand) {
+                opening = cand
+            }
+            if ending == nil, let cand = neighbor?.ending, isValid(cand) {
+                ending = cand
+            }
+            if opening != nil && ending != nil { break }
+        }
+
+        guard opening != nil || ending != nil else { return nil }
+        return AniSkipResult(opening: opening, ending: ending)
     }
 
     nonisolated static func parseResponse(data: Data, targetDuration: Double = 0) -> AniSkipResult {

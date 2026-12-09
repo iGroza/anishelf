@@ -121,6 +121,15 @@ struct SettingsView: View {
                             in: Capsule()
                         )
                 }
+                if icloud.status.isAvailable && (icloud.syncedTitlesCount > 0 || icloud.syncedEpisodesCount > 0) {
+                    LabeledContent(
+                        L10n.t("В облаке", "In iCloud"),
+                        value: L10n.t(
+                            "\(icloud.syncedTitlesCount) тайтлов · \(icloud.syncedEpisodesCount) серий",
+                            "\(icloud.syncedTitlesCount) titles · \(icloud.syncedEpisodesCount) episodes"
+                        )
+                    )
+                }
                 Button(L10n.t("Синхронизировать сейчас", "Sync Now")) {
                     ShelfHaptics.impact(.light)
                     Task { await library.syncProgressWithICloud() }

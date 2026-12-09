@@ -1559,6 +1559,175 @@ final class AniShelfTests: XCTestCase {
         XCTAssertNil(cached)
     }
 
+    // MARK: - BRAIN-NOTE-31: Sequential Remaining Episodes Download Order
+
+    @MainActor
+    func testDownloadPlannerRemainingEpisodesInOrderStartsAfterLastWatchedAndPreservesAscendingOrder() {
+        // Deliberately unsorted input episodes to verify strict ascending ordering
+        let eps = [6, 2, 5, 1, 4, 3, 7].map { makeEpisode(id: "seq-ep-\($0)", ordinal: Double($0)) }
+        let anime = makeAnime(id: 9100, episodes: eps)
+
+        // 1. Unwatched -> starts from ep 1 in strict ascending order 1..7
+        let allRemaining = DownloadPlanner.remainingEpisodesInOrder(anime: anime, progress: [:])
+        XCTAssertEqual(allRemaining.map(\.ordinal), [1, 2, 3, 4, 5, 6, 7])
+
+        // 2. Completed up to ep 4 (and ep 5 in progress, ep 6 already downloaded) -> queues 5, 7 in ascending order
+        let progress: [String: PlaybackProgress] = [
+            "seq-ep-4": PlaybackProgress(seconds: 1440, duration: 1440, completed: true, updatedAt: Date()),
+            "seq-ep-5": PlaybackProgress(seconds: 400, duration: 1440, completed: false, updatedAt: Date())
+        ]
+        let afterEp4 = DownloadPlanner.remainingEpisodesInOrder(
+            anime: anime,
+            progress: progress,
+            alreadyDownloadedIDs: ["seq-ep-6"]
+        )
+        XCTAssertEqual(afterEp4.map(\.ordinal), [5, 7])
+
+        // 3. DownloadManager.enqueueBatch preserves exact FIFO ascending order
+        let manager = DownloadManager.shared
+        let uniqueEps = [5, 6, 7].map { makeEpisode(id: "fifo-\($0)-\(UUID().uuidString)", ordinal: Double($0)) }
+        let fifoAnime = makeAnime(id: 9101, episodes: uniqueEps)
+        manager.enqueueBatch(anime: fifoAnime, episodes: uniqueEps, automatic: false)
+        let queued = manager.records.filter { $0.anime.id == 9101 }
+        XCTAssertEqual(queued.map(\.episode.ordinal), [5, 6, 7])
+        manager.removeAll(forAnimeID: 9101)
+    }
+
+    // MARK: - BRAIN-NOTE-32: Jikan Pagination & AniSkip mixed-op / Neighboring-Episode Fallback
+
+    func testJikanPaginationAndAniSkipNeighborFallback() {
+        // 1. Jikan page calculation (100 episodes per page)
+        XCTAssertEqual(EpisodeMetadataService.jikanPage(forEpisode: 1), 1)
+        XCTAssertEqual(EpisodeMetadataService.jikanPage(forEpisode: 100), 1)
+        XCTAssertEqual(EpisodeMetadataService.jikanPage(forEpisode: 101), 2)
+        XCTAssertEqual(EpisodeMetadataService.jikanPage(forEpisode: 299), 3)
+        XCTAssertNotNil(URLPolicy.remote("https://api.jikan.moe/v4/anime/21/episodes?page=3", kind: .api))
+
+        let jikanJSON = """
+        {
+          "data": [
+            { "mal_id": 299, "title": "Fierce Sword Attacks! Zoro vs. Kaku", "title_romanji": "Hakujin no Moushuu!" }
+          ]
+        }
+        """
+        let jikanParsed = EpisodeMetadataService.parseJikanPage(data: Data(jikanJSON.utf8))
+        XCTAssertEqual(jikanParsed[299]?.title, "Fierce Sword Attacks! Zoro vs. Kaku")
+
+        // 2. AniSkip mixed-op parsing
+        let mixedOpJSON = """
+        {
+          "found": true,
+          "results": [
+            { "interval": { "startTime": 15.735, "endTime": 161.437 }, "skipType": "mixed-op", "episodeLength": 1400.065 }
+          ]
+        }
+        """
+        let mixedOp = AniSkipService.parseResponse(data: Data(mixedOpJSON.utf8), targetDuration: 1440)
+        XCTAssertEqual(mixedOp.opening?.start, 15.735)
+        XCTAssertEqual(mixedOp.opening?.stop, 161.437)
+
+        // 3. Neighbor search order and fallback when primary ep 299 has no OP (404 or recap-only)
+        XCTAssertEqual(AniSkipService.neighborSearchOrder(for: 299), [298, 300, 297, 301])
+        XCTAssertEqual(AniSkipService.neighborSearchOrder(for: 1), [2, 3])
+
+        let ep299RecapOnly = AniSkipResult(opening: nil, ending: nil)
+        let ep298Hit = AniSkipResult(opening: SkipInterval(start: 15.735, stop: 161.437), ending: nil)
+        let resolved = AniSkipService.resolveWithNeighborFallback(
+            primary: ep299RecapOnly,
+            neighbors: [ep298Hit],
+            maxDuration: 1440
+        )
+        XCTAssertEqual(resolved?.opening?.start, 15.735)
+        XCTAssertEqual(resolved?.opening?.stop, 161.437)
+    }
+
+    // MARK: - BRAIN-NOTE-33: Full Cross-Device iCloud Sync Merge & Tombstones
+
+    func testCloudStateMergerMultiDeviceMergeTombstonesAndV1Compatibility() throws {
+        let t1 = Date(timeIntervalSince1970: 1_700_000_100)
+        let t2 = Date(timeIntervalSince1970: 1_700_000_200)
+        let t3 = Date(timeIntervalSince1970: 1_700_000_300)
+
+        let animeX = makeAnime(id: 1001, episodes: [])
+        let animeY = makeAnime(id: 1002, episodes: [])
+
+        // 1. Device A (iPhone) has shelf + progress + history + dub; Device B (Mac) is empty
+        let deviceA = ICloudSyncState(
+            schemaVersion: 2,
+            updatedAt: t1,
+            subscriptions: ["1001": SyncedSubscription(anime: animeX, updatedAt: t1)],
+            progress: ["ep-x-5": PlaybackProgress(seconds: 600, duration: 1440, completed: false, updatedAt: t1)],
+            watchHistory: [
+                WatchHistoryEntry(
+                    animeID: 1001, episodeID: "ep-x-5", animeTitle: "Anime X", posterPath: nil,
+                    episodeNumber: 5, episodeTitle: "Fifth", dubName: "Animedia",
+                    positionSeconds: 600, durationSeconds: 1440, watchedAt: t1
+                )
+            ],
+            preferredDubByAnime: ["1001": TimestampedValue(value: "kodik-739", updatedAt: t1)]
+        )
+        let emptyMac = ICloudSyncState()
+        XCTAssertTrue(emptyMac.isEmpty)
+
+        let mergedEmpty = CloudStateMerger.merge(local: emptyMac, remote: deviceA)
+        XCTAssertEqual(mergedEmpty.subscriptions.keys.sorted(), ["1001"])
+        XCTAssertEqual(mergedEmpty.progress["ep-x-5"]?.seconds, 600)
+        XCTAssertEqual(mergedEmpty.watchHistory.count, 1)
+        XCTAssertEqual(mergedEmpty.preferredDubByAnime["1001"]?.value, "kodik-739")
+
+        // 2. Concurrent edits: Device A has Anime X + ep 5; Device B adds Anime Y + ep 2
+        let deviceB = ICloudSyncState(
+            schemaVersion: 2,
+            updatedAt: t2,
+            subscriptions: ["1002": SyncedSubscription(anime: animeY, updatedAt: t2)],
+            progress: ["ep-y-2": PlaybackProgress(seconds: 1200, duration: 1440, completed: true, updatedAt: t2)],
+            watchHistory: [
+                WatchHistoryEntry(
+                    animeID: 1002, episodeID: "ep-y-2", animeTitle: "Anime Y", posterPath: nil,
+                    episodeNumber: 2, episodeTitle: "Second", dubName: "AniLibria",
+                    positionSeconds: 1200, durationSeconds: 1440, watchedAt: t2
+                )
+            ],
+            preferredDubByAnime: ["1002": TimestampedValue(value: "aniliberty-default", updatedAt: t2)]
+        )
+        let mergedBoth = CloudStateMerger.merge(local: deviceA, remote: deviceB)
+        XCTAssertEqual(mergedBoth.subscriptions.keys.sorted(), ["1001", "1002"])
+        XCTAssertEqual(mergedBoth.progress.keys.sorted(), ["ep-x-5", "ep-y-2"])
+        XCTAssertEqual(mergedBoth.watchHistory.map(\.episodeID), ["ep-y-2", "ep-x-5"]) // newest first
+
+        // 3. Tombstone test: Device A removes Anime X at t3 > t1 -> stays removed after merging with Device B (which had it at t1)
+        let deviceADeletedX = ICloudSyncState(
+            schemaVersion: 2,
+            updatedAt: t3,
+            subscriptions: [:],
+            deletedSubscriptionDates: ["1001": t3]
+        )
+        let mergedAfterDelete = CloudStateMerger.merge(local: deviceADeletedX, remote: deviceA)
+        XCTAssertNil(mergedAfterDelete.subscriptions["1001"], "Deleted subscription tombstone at t3 must prevent resurrection of t1 entry")
+        XCTAssertEqual(mergedAfterDelete.deletedSubscriptionDates["1001"], t3)
+
+        // 4. Backward compatibility: decoding legacy v1 ICloudProgressEnvelope (only `progress`)
+        let v1JSON = """
+        {
+          "schemaVersion": 1,
+          "updatedAt": 1700000100,
+          "progress": {
+            "legacy-ep-1": {
+              "seconds": 320,
+              "duration": 1440,
+              "completed": false,
+              "updatedAt": 1700000100
+            }
+          }
+        }
+        """
+        let decodedV1 = ICloudProgressSync.decodeState(from: Data(v1JSON.utf8))
+        XCTAssertNotNil(decodedV1)
+        XCTAssertEqual(decodedV1?.progress["legacy-ep-1"]?.seconds, 320)
+        XCTAssertTrue(decodedV1?.subscriptions.isEmpty == true)
+        XCTAssertTrue(decodedV1?.watchHistory.isEmpty == true)
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

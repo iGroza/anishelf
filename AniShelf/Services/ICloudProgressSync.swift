@@ -36,19 +36,15 @@ enum ICloudSyncStatus: Equatable {
     }
 }
 
-private struct ICloudProgressEnvelope: Codable {
-    var schemaVersion: Int = 1
-    var updatedAt: Date = Date()
-    var progress: [String: PlaybackProgress]
-}
-
 @MainActor
 final class ICloudProgressSync: NSObject, ObservableObject {
     static let shared = ICloudProgressSync()
 
     @Published private(set) var status: ICloudSyncStatus = .unavailable
+    @Published private(set) var syncedTitlesCount: Int = 0
+    @Published private(set) var syncedEpisodesCount: Int = 0
 
-    private let maxRemoteBytes = 5 * 1024 * 1024
+    private let maxRemoteBytes = 10 * 1024 * 1024
     private let fileName = "AniShelfProgress.json"
     private let presenterQueue: OperationQueue = {
         let q = OperationQueue()
@@ -64,7 +60,9 @@ final class ICloudProgressSync: NSObject, ObservableObject {
     }
     private var isPresenterRegistered = false
     private var identityObserver: NSObjectProtocol?
-    private var onRemoteUpdate: (([String: PlaybackProgress]) -> Void)?
+    private var metadataQuery: NSMetadataQuery?
+    private var metadataObserver: NSObjectProtocol?
+    private var onRemoteStateUpdate: ((ICloudSyncState) -> Void)?
 
     private override init() {
         super.init()
@@ -79,8 +77,8 @@ final class ICloudProgressSync: NSObject, ObservableObject {
         }
     }
 
-    func start(onRemoteUpdate: @escaping ([String: PlaybackProgress]) -> Void) {
-        self.onRemoteUpdate = onRemoteUpdate
+    func start(onRemoteUpdate: @escaping (ICloudSyncState) -> Void) {
+        self.onRemoteStateUpdate = onRemoteUpdate
         Task {
             await configureContainer()
         }
@@ -88,6 +86,7 @@ final class ICloudProgressSync: NSObject, ObservableObject {
 
     func configureContainer() async {
         unregisterPresenter()
+        stopMetadataQuery()
         let explicitContainerID = Bundle.main.bundleIdentifier.map { "iCloud.\($0)" }
         let resolvedURL: URL? = await Task.detached(priority: .utility) { [fileName, explicitContainerID] in
             let root = FileManager.default.url(forUbiquityContainerIdentifier: nil)
@@ -108,33 +107,37 @@ final class ICloudProgressSync: NSObject, ObservableObject {
 
         status = .idle
         registerPresenter()
+        startMetadataQuery()
     }
 
-    func sync(localProgress: [String: PlaybackProgress]) async -> [String: PlaybackProgress] {
+    func sync(localState: ICloudSyncState) async -> ICloudSyncState {
         if fileURL == nil {
             await configureContainer()
         }
         guard let targetURL = fileURL else {
             status = .unavailable
-            return localProgress
+            return localState
         }
 
         status = .syncing
         let maxBytes = maxRemoteBytes
 
         do {
-            let merged: [String: PlaybackProgress] = try await Task.detached(priority: .utility) {
-                try Self.coordinatedMergeAndWrite(
+            let merged: ICloudSyncState = try await Task.detached(priority: .utility) {
+                Self.ensureDownloadedIfNeeded(url: targetURL, timeoutSeconds: 4.0)
+                return try Self.coordinatedMergeAndWrite(
                     at: targetURL,
-                    localProgress: localProgress,
+                    localState: localState,
                     maxBytes: maxBytes
                 )
             }.value
+            syncedTitlesCount = merged.subscriptions.count
+            syncedEpisodesCount = merged.progress.count
             status = .synced(Date())
             return merged
         } catch {
             status = .error(error.localizedDescription)
-            return localProgress
+            return localState
         }
     }
 
@@ -150,14 +153,94 @@ final class ICloudProgressSync: NSObject, ObservableObject {
         isPresenterRegistered = false
     }
 
+    private func startMetadataQuery() {
+        guard !AniShelfApp.isTesting, metadataQuery == nil else { return }
+        let query = NSMetadataQuery()
+        query.searchScopes = [NSMetadataQueryUbiquitousDocumentsScope]
+        query.predicate = NSPredicate(format: "%K == %@", NSMetadataItemFSNameKey, fileName)
+        metadataObserver = NotificationCenter.default.addObserver(
+            forName: .NSMetadataQueryDidUpdate,
+            object: query,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                await self?.pullRemoteStateIfAvailable()
+            }
+        }
+        query.start()
+        metadataQuery = query
+    }
+
+    private func stopMetadataQuery() {
+        if let observer = metadataObserver {
+            NotificationCenter.default.removeObserver(observer)
+            metadataObserver = nil
+        }
+        metadataQuery?.stop()
+        metadataQuery = nil
+    }
+
+    private func pullRemoteStateIfAvailable() async {
+        guard let url = fileURL else { return }
+        let maxBytes = maxRemoteBytes
+        let remote = await Task.detached(priority: .utility) { () -> ICloudSyncState? in
+            Self.ensureDownloadedIfNeeded(url: url, timeoutSeconds: 3.0)
+            var coordinatorError: NSError?
+            var result: ICloudSyncState?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { readURL in
+                result = Self.readState(from: readURL, maxBytes: maxBytes)
+            }
+            return result
+        }.value
+        if let remote {
+            syncedTitlesCount = remote.subscriptions.count
+            syncedEpisodesCount = remote.progress.count
+            onRemoteStateUpdate?(remote)
+            status = .synced(Date())
+        }
+    }
+
+    /// Triggers iCloud Drive download if the file is currently an evicted `.icloud` placeholder
+    /// and waits briefly for it to materialize locally (critical on macOS / fresh iOS installs).
+    private nonisolated static func ensureDownloadedIfNeeded(url: URL, timeoutSeconds: TimeInterval) {
+        let fm = FileManager.default
+        let placeholderURL = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).icloud")
+
+        let hasPlaceholder = fm.fileExists(atPath: placeholderURL.path)
+        let values = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
+        let needsDownload = hasPlaceholder
+            || (!fm.fileExists(atPath: url.path) && values?.ubiquitousItemDownloadingStatus != .current)
+            || (values?.ubiquitousItemDownloadingStatus == .notDownloaded)
+
+        guard needsDownload else { return }
+
+        try? fm.startDownloadingUbiquitousItem(at: url)
+        if hasPlaceholder {
+            try? fm.startDownloadingUbiquitousItem(at: placeholderURL)
+        }
+
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if fm.fileExists(atPath: url.path) {
+                let currentStatus = (try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus
+                if currentStatus == nil || currentStatus == .current {
+                    return
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+    }
+
     private nonisolated static func coordinatedMergeAndWrite(
         at url: URL,
-        localProgress: [String: PlaybackProgress],
+        localState: ICloudSyncState,
         maxBytes: Int
-    ) throws -> [String: PlaybackProgress] {
+    ) throws -> ICloudSyncState {
         var coordinatorError: NSError?
         var operationError: Error?
-        var mergedResult = localProgress
+        var mergedResult = localState
 
         let coordinator = NSFileCoordinator(filePresenter: nil)
         coordinator.coordinate(
@@ -168,30 +251,41 @@ final class ICloudProgressSync: NSObject, ObservableObject {
             error: &coordinatorError
         ) { readURL, writeURL in
             do {
-                var accumulated = localProgress
+                var accumulated = localState
+                var remoteExists = false
 
                 if FileManager.default.fileExists(atPath: readURL.path),
-                   let remote = Self.readProgress(from: readURL, maxBytes: maxBytes) {
-                    accumulated = ProgressSyncMerger.merge(local: accumulated, remote: remote)
+                   let remote = Self.readState(from: readURL, maxBytes: maxBytes) {
+                    remoteExists = true
+                    accumulated = CloudStateMerger.merge(local: accumulated, remote: remote)
                 }
 
-                // Resolve any iCloud Drive conflict versions by merging per-episode latest updatedAt.
+                // Resolve any iCloud Drive conflict versions by merging full state.
                 if let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: readURL), !conflicts.isEmpty {
                     for version in conflicts {
-                        if let conflictProgress = Self.readProgress(from: version.url, maxBytes: maxBytes) {
-                            accumulated = ProgressSyncMerger.merge(local: accumulated, remote: conflictProgress)
+                        if let conflictState = Self.readState(from: version.url, maxBytes: maxBytes) {
+                            remoteExists = true
+                            accumulated = CloudStateMerger.merge(local: accumulated, remote: conflictState)
                         }
                         version.isResolved = true
                     }
                     try? NSFileVersion.removeOtherVersionsOfItem(at: readURL)
                 }
 
-                let envelope = ICloudProgressEnvelope(updatedAt: Date(), progress: accumulated)
+                // Never overwrite iCloud (or create an empty file over a pending placeholder) with an empty device state.
+                if accumulated.isEmpty && !remoteExists {
+                    mergedResult = accumulated
+                    return
+                }
+
+                var toWrite = accumulated
+                toWrite.schemaVersion = 2
+                toWrite.updatedAt = Date()
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
-                let data = try encoder.encode(envelope)
+                let data = try encoder.encode(toWrite)
                 try data.write(to: writeURL, options: [.atomic])
-                mergedResult = accumulated
+                mergedResult = toWrite
             } catch {
                 operationError = error
             }
@@ -202,17 +296,24 @@ final class ICloudProgressSync: NSObject, ObservableObject {
         return mergedResult
     }
 
-    private nonisolated static func readProgress(from url: URL, maxBytes: Int) -> [String: PlaybackProgress]? {
+    nonisolated static func readState(from url: URL, maxBytes: Int) -> ICloudSyncState? {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = attributes[.size] as? NSNumber,
               size.intValue <= maxBytes,
               let data = try? Data(contentsOf: url) else {
             return nil
         }
-        if let envelope = try? JSONDecoder().decode(ICloudProgressEnvelope.self, from: data) {
-            return envelope.progress
+        return decodeState(from: data)
+    }
+
+    nonisolated static func decodeState(from data: Data) -> ICloudSyncState? {
+        if let state = try? JSONDecoder().decode(ICloudSyncState.self, from: data) {
+            return state
         }
-        return try? JSONDecoder().decode([String: PlaybackProgress].self, from: data)
+        if let legacyMap = try? JSONDecoder().decode([String: PlaybackProgress].self, from: data) {
+            return ICloudSyncState(schemaVersion: 1, updatedAt: Date(), progress: legacyMap)
+        }
+        return nil
     }
 }
 
@@ -227,21 +328,7 @@ extension ICloudProgressSync: NSFilePresenter {
 
     nonisolated func presentedItemDidChange() {
         Task { @MainActor in
-            guard let url = self.fileURL else { return }
-            let maxBytes = self.maxRemoteBytes
-            let remote = await Task.detached(priority: .utility) { () -> [String: PlaybackProgress]? in
-                var coordinatorError: NSError?
-                var result: [String: PlaybackProgress]?
-                let coordinator = NSFileCoordinator(filePresenter: nil)
-                coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { readURL in
-                    result = Self.readProgress(from: readURL, maxBytes: maxBytes)
-                }
-                return result
-            }.value
-            if let remote {
-                self.onRemoteUpdate?(remote)
-                self.status = .synced(Date())
-            }
+            await self.pullRemoteStateIfAvailable()
         }
     }
 }

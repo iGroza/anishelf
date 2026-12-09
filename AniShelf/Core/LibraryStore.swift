@@ -11,6 +11,13 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var preferredDubByAnime: [Int: String] = [:]
     @Published private(set) var episodeSkipOverrides: [String: CustomSkipOverride] = [:]
     @Published private(set) var dubSkipOverrides: [String: CustomSkipOverride] = [:]
+    @Published private(set) var mutedNotificationAnimeIDs: Set<Int> = []
+    @Published private(set) var watchHistory: [WatchHistoryEntry] = []
+
+    private var subscriptionUpdatedAt: [Int: Date] = [:]
+    private var deletedSubscriptionDates: [Int: Date] = [:]
+    private var preferredDubUpdatedAt: [Int: Date] = [:]
+    private var historyClearedAt: Date?
     @Published var preferences = Preferences() {
         didSet {
             guard !isRestoringSnapshot else { return }
@@ -54,6 +61,12 @@ final class LibraryStore: ObservableObject {
         var preferredDubByAnime: [Int: String]?
         var episodeSkipOverrides: [String: CustomSkipOverride]?
         var dubSkipOverrides: [String: CustomSkipOverride]?
+        var mutedNotificationAnimeIDs: [Int]?
+        var watchHistory: [WatchHistoryEntry]?
+        var subscriptionUpdatedAt: [Int: Date]?
+        var deletedSubscriptionDates: [Int: Date]?
+        var preferredDubUpdatedAt: [Int: Date]?
+        var historyClearedAt: Date?
     }
 
     init(storageName: String = "library.json", startICloudSync: Bool = true) {
@@ -69,6 +82,15 @@ final class LibraryStore: ObservableObject {
             preferredDubByAnime = saved.preferredDubByAnime ?? [:]
             episodeSkipOverrides = saved.episodeSkipOverrides ?? [:]
             dubSkipOverrides = saved.dubSkipOverrides ?? [:]
+            mutedNotificationAnimeIDs = Set(saved.mutedNotificationAnimeIDs ?? [])
+            watchHistory = saved.watchHistory ?? []
+            subscriptionUpdatedAt = saved.subscriptionUpdatedAt ?? [:]
+            deletedSubscriptionDates = saved.deletedSubscriptionDates ?? [:]
+            preferredDubUpdatedAt = saved.preferredDubUpdatedAt ?? [:]
+            historyClearedAt = saved.historyClearedAt
+        }
+        if watchHistory.isEmpty && !progress.isEmpty && historyClearedAt == nil {
+            backfillWatchHistory()
         }
         L10n.currentLanguage = preferences.language
         ShelfStyle.currentTheme = preferences.accentTheme
@@ -77,10 +99,24 @@ final class LibraryStore: ObservableObject {
         if startICloudSync {
             Task { @MainActor [weak self] in
                 ICloudProgressSync.shared.start { [weak self] remote in
-                    self?.mergeRemoteProgress(remote)
+                    self?.mergeRemoteState(remote)
                 }
             }
         }
+    }
+
+    func isNotificationsMuted(for animeID: Int) -> Bool {
+        mutedNotificationAnimeIDs.contains(animeID)
+    }
+
+    func toggleNotificationsMuted(for animeID: Int) {
+        if mutedNotificationAnimeIDs.contains(animeID) {
+            mutedNotificationAnimeIDs.remove(animeID)
+        } else {
+            mutedNotificationAnimeIDs.insert(animeID)
+        }
+        save()
+        Task { await rescheduleAiringNotifications(forceRefreshSchedule: false) }
     }
 
     func isSubscribed(_ id: Int) -> Bool {
@@ -89,8 +125,12 @@ final class LibraryStore: ObservableObject {
 
     func subscribe(_ anime: Anime) {
         guard !isSubscribed(anime.id) else { return }
+        let now = Date()
         subscriptions.append(Subscription(anime: anime))
+        subscriptionUpdatedAt[anime.id] = now
+        deletedSubscriptionDates.removeValue(forKey: anime.id)
         save()
+        scheduleICloudSync()
         fillDownloadWindow()
         #if os(iOS)
         BackgroundRefresh.schedule()
@@ -99,8 +139,11 @@ final class LibraryStore: ObservableObject {
 
     func unsubscribe(_ id: Int) {
         subscriptions.removeAll { $0.id == id }
+        subscriptionUpdatedAt.removeValue(forKey: id)
+        deletedSubscriptionDates[id] = Date()
         DownloadManager.shared.cancelAutomatic(animeID: id)
         save()
+        scheduleICloudSync()
     }
 
     func updateAnime(_ anime: Anime) {
@@ -119,7 +162,9 @@ final class LibraryStore: ObservableObject {
 
     func setPreferredDub(_ dubID: String, for animeID: Int) {
         preferredDubByAnime[animeID] = dubID
+        preferredDubUpdatedAt[animeID] = Date()
         save()
+        scheduleICloudSync()
     }
 
     func resolvedDub(for anime: Anime) -> DubTrack {
@@ -141,11 +186,13 @@ final class LibraryStore: ObservableObject {
     func setEpisodeSkipOverride(_ override: CustomSkipOverride?, for episodeID: String) {
         episodeSkipOverrides[episodeID] = override
         save()
+        scheduleICloudSync()
     }
 
     func setDubSkipOverride(_ override: CustomSkipOverride?, animeID: Int, dubID: String) {
         dubSkipOverrides[Self.dubOverrideKey(animeID: animeID, dubID: dubID)] = override
         save()
+        scheduleICloudSync()
     }
 
     func record(
@@ -174,11 +221,96 @@ final class LibraryStore: ObservableObject {
             inferEarlierWatchedEpisodes(completedEpisodeID: episodeID, anime: anime, now: now)
         }
 
+        upsertWatchHistory(
+            episodeID: episodeID,
+            seconds: min(seconds, duration),
+            duration: duration,
+            anime: anime,
+            watchedAt: now
+        )
+
         save()
         scheduleICloudSync()
         if completed && !wasCompleted {
             fillDownloadWindow()
         }
+    }
+
+    func removeHistoryEntry(id: String) {
+        watchHistory.removeAll { $0.id == id }
+        save()
+        scheduleICloudSync()
+    }
+
+    func clearWatchHistory() {
+        watchHistory.removeAll()
+        historyClearedAt = Date()
+        save()
+        scheduleICloudSync()
+    }
+
+    private func upsertWatchHistory(
+        episodeID: String,
+        seconds: Double,
+        duration: Double,
+        anime: Anime?,
+        watchedAt: Date
+    ) {
+        let resolvedAnime: Anime? = anime ?? subscriptions.first(where: { sub in
+            sub.anime.availableDubs.contains { $0.sortedEpisodes.contains { $0.id == episodeID } }
+                || sub.anime.sortedEpisodes.contains { $0.id == episodeID }
+        })?.anime
+        guard let targetAnime = resolvedAnime else { return }
+
+        let matchingDub = targetAnime.availableDubs.first { dub in
+            dub.sortedEpisodes.contains { $0.id == episodeID }
+        }
+        let ep = matchingDub?.sortedEpisodes.first(where: { $0.id == episodeID })
+            ?? targetAnime.sortedEpisodes.first(where: { $0.id == episodeID })
+        guard let ep else { return }
+
+        let entry = WatchHistoryEntry(
+            animeID: targetAnime.id,
+            episodeID: ep.id,
+            animeTitle: targetAnime.title,
+            posterPath: targetAnime.posterURL?.absoluteString,
+            episodeNumber: ep.ordinal,
+            episodeTitle: ep.name ?? "",
+            dubName: matchingDub?.title,
+            positionSeconds: seconds,
+            durationSeconds: duration,
+            watchedAt: watchedAt
+        )
+        watchHistory.removeAll { $0.id == entry.id }
+        watchHistory.insert(entry, at: 0)
+        if watchHistory.count > 500 {
+            watchHistory = Array(watchHistory.prefix(500))
+        }
+    }
+
+    private func backfillWatchHistory() {
+        var entries: [WatchHistoryEntry] = []
+        for sub in subscriptions {
+            let dub = resolvedDub(for: sub.anime)
+            for ep in dub.sortedEpisodes {
+                guard let prog = progress[ep.id], prog.seconds > 0 || prog.completed else { continue }
+                entries.append(
+                    WatchHistoryEntry(
+                        animeID: sub.id,
+                        episodeID: ep.id,
+                        animeTitle: sub.anime.title,
+                        posterPath: sub.anime.posterURL?.absoluteString,
+                        episodeNumber: ep.ordinal,
+                        episodeTitle: ep.name ?? "",
+                        dubName: dub.title,
+                        positionSeconds: prog.seconds,
+                        durationSeconds: prog.duration,
+                        watchedAt: prog.updatedAt
+                    )
+                )
+            }
+        }
+        watchHistory = Array(entries.sorted { $0.watchedAt > $1.watchedAt }.prefix(500))
     }
 
     /// Marks earlier episodes (`ordinal < completedEpisode.ordinal`) as watched without
@@ -240,6 +372,101 @@ final class LibraryStore: ObservableObject {
         fillDownloadWindow()
     }
 
+    func buildSyncState() -> ICloudSyncState {
+        var syncedSubs: [String: SyncedSubscription] = [:]
+        for sub in subscriptions {
+            let lightAnime = DownloadManager.sanitizedMetadata(sub.anime)
+            syncedSubs[String(sub.id)] = SyncedSubscription(
+                anime: lightAnime,
+                updatedAt: subscriptionUpdatedAt[sub.id] ?? Date.distantPast
+            )
+        }
+        var deletedMap: [String: Date] = [:]
+        for (id, date) in deletedSubscriptionDates {
+            deletedMap[String(id)] = date
+        }
+        var dubMap: [String: TimestampedValue<String>] = [:]
+        for (id, dubID) in preferredDubByAnime {
+            dubMap[String(id)] = TimestampedValue(
+                value: dubID,
+                updatedAt: preferredDubUpdatedAt[id] ?? Date.distantPast
+            )
+        }
+        return ICloudSyncState(
+            schemaVersion: 2,
+            updatedAt: Date(),
+            subscriptions: syncedSubs,
+            deletedSubscriptionDates: deletedMap,
+            progress: progress,
+            watchHistory: watchHistory,
+            historyClearedAt: historyClearedAt,
+            preferredDubByAnime: dubMap,
+            episodeSkipOverrides: episodeSkipOverrides,
+            dubSkipOverrides: dubSkipOverrides
+        )
+    }
+
+    func applyMergedSyncState(_ merged: ICloudSyncState) {
+        let existingByID = Dictionary(uniqueKeysWithValues: subscriptions.map { ($0.id, $0) })
+        var newSubs: [Subscription] = []
+        var newSubDates: [Int: Date] = [:]
+        var needsDetailFetchIDs: [Int] = []
+
+        for (key, syncedSub) in merged.subscriptions {
+            guard let id = Int(key) else { continue }
+            newSubDates[id] = syncedSub.updatedAt
+            if let existing = existingByID[id] {
+                newSubs.append(existing)
+            } else {
+                newSubs.append(Subscription(anime: syncedSub.anime))
+                if syncedSub.anime.sortedEpisodes.isEmpty {
+                    needsDetailFetchIDs.append(id)
+                }
+            }
+        }
+        newSubs.sort { (newSubDates[$0.id] ?? .distantPast) > (newSubDates[$1.id] ?? .distantPast) }
+
+        var newDeleted: [Int: Date] = [:]
+        for (key, date) in merged.deletedSubscriptionDates {
+            if let id = Int(key) { newDeleted[id] = date }
+        }
+
+        var newDubs: [Int: String] = [:]
+        var newDubDates: [Int: Date] = [:]
+        for (key, ts) in merged.preferredDubByAnime {
+            if let id = Int(key) {
+                newDubs[id] = ts.value
+                newDubDates[id] = ts.updatedAt
+            }
+        }
+
+        subscriptions = newSubs
+        subscriptionUpdatedAt = newSubDates
+        deletedSubscriptionDates = newDeleted
+        progress = merged.progress
+        watchHistory = merged.watchHistory
+        historyClearedAt = merged.historyClearedAt
+        preferredDubByAnime = newDubs
+        preferredDubUpdatedAt = newDubDates
+        episodeSkipOverrides = merged.episodeSkipOverrides
+        dubSkipOverrides = merged.dubSkipOverrides
+
+        save()
+        fillDownloadWindow()
+        DownloadManager.shared.runAutoCleanup()
+
+        // Hydrate full episode lists for any newly synced subscriptions from another device (e.g. iPhone -> Mac).
+        if !needsDetailFetchIDs.isEmpty && !AniShelfApp.isTesting {
+            Task { @MainActor [weak self] in
+                for id in needsDetailFetchIDs {
+                    if let full = try? await AnimeAPI.shared.detail(id: id) {
+                        self?.updateAnime(full)
+                    }
+                }
+            }
+        }
+    }
+
     func mergeRemoteProgress(_ remote: [String: PlaybackProgress]) {
         let merged = ProgressSyncMerger.merge(local: progress, remote: remote)
         if merged != progress {
@@ -250,13 +477,17 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    func mergeRemoteState(_ remote: ICloudSyncState) {
+        let local = buildSyncState()
+        let merged = CloudStateMerger.merge(local: local, remote: remote)
+        applyMergedSyncState(merged)
+    }
+
     func syncProgressWithICloud() async {
-        let merged = await ICloudProgressSync.shared.sync(localProgress: progress)
-        if merged != progress {
-            progress = merged
-            save()
-            fillDownloadWindow()
-            DownloadManager.shared.runAutoCleanup()
+        let local = buildSyncState()
+        let merged = await ICloudProgressSync.shared.sync(localState: local)
+        if merged != local {
+            applyMergedSyncState(merged)
         }
     }
 
@@ -321,8 +552,9 @@ final class LibraryStore: ObservableObject {
         DownloadManager.shared.runAutoCleanup()
 
         // Layer 1: Instant new-episode notifications (also seeds baseline cleanly on first run).
+        let notifySubscriptions = subscriptions.filter { !mutedNotificationAnimeIDs.contains($0.id) }
         await EpisodeNotificationService.shared.processSubscriptionRefresh(
-            subscriptions: subscriptions,
+            subscriptions: notifySubscriptions,
             preferredDubByAnime: preferredDubByAnime,
             notifyNewEpisodes: preferences.notifyNewEpisodes
         )
@@ -332,7 +564,8 @@ final class LibraryStore: ObservableObject {
     }
 
     func rescheduleAiringNotifications(forceRefreshSchedule: Bool = false) async {
-        let ongoingMalIDs = subscriptions
+        let notifySubscriptions = subscriptions.filter { !mutedNotificationAnimeIDs.contains($0.id) }
+        let ongoingMalIDs = notifySubscriptions
             .filter { $0.anime.isOngoing == true }
             .compactMap { $0.anime.effectiveMalID }
         let airingByMalID = await AiringScheduleService.shared.fetchNextAiring(
@@ -340,13 +573,13 @@ final class LibraryStore: ObservableObject {
             forceRefresh: forceRefreshSchedule
         )
         var airingByAnimeID: [Int: NextAiringInfo] = [:]
-        for sub in subscriptions {
+        for sub in notifySubscriptions {
             if let malID = sub.anime.effectiveMalID, let info = airingByMalID[malID] {
                 airingByAnimeID[sub.id] = info
             }
         }
         await EpisodeNotificationService.shared.rescheduleAiringAlerts(
-            subscriptions: subscriptions,
+            subscriptions: notifySubscriptions,
             airingByAnime: airingByAnimeID,
             enabled: preferences.notifyNewEpisodes && preferences.notifyAiringSchedule
         )
@@ -389,7 +622,13 @@ final class LibraryStore: ObservableObject {
             lastChecked: lastChecked,
             preferredDubByAnime: preferredDubByAnime,
             episodeSkipOverrides: episodeSkipOverrides,
-            dubSkipOverrides: dubSkipOverrides
+            dubSkipOverrides: dubSkipOverrides,
+            mutedNotificationAnimeIDs: Array(mutedNotificationAnimeIDs).sorted(),
+            watchHistory: watchHistory,
+            subscriptionUpdatedAt: subscriptionUpdatedAt,
+            deletedSubscriptionDates: deletedSubscriptionDates,
+            preferredDubUpdatedAt: preferredDubUpdatedAt,
+            historyClearedAt: historyClearedAt
         )
         if AniShelfApp.isTesting {
             do {

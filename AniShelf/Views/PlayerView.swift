@@ -272,14 +272,21 @@ final class PlaybackController: NSObject, ObservableObject {
             || anime.availableDubs.contains { dub in dub.episodes.contains { $0.name?.isEmpty ?? true } }
         guard needsTitles else { return }
 
+        let targetEpisodeNumber = Int(episode.ordinal.rounded())
         metadataEnrichTask = Task { @MainActor [weak self] in
+            defer { self?.metadataEnrichTask = nil }
             guard let self else { return }
-            let external = await EpisodeMetadataService.shared.fetchMetadata(malID: malID)
+            let external = await EpisodeMetadataService.shared.fetchMetadata(
+                malID: malID,
+                episodeNumber: targetEpisodeNumber > 0 ? targetEpisodeNumber : nil
+            )
             guard !Task.isCancelled else { return }
             let enriched = MetadataMerger.enrich(anime: self.anime, external: external)
             self.anime = enriched
             LibraryStore.shared.updateAnime(enriched)
-            // Update active episode's title & duration if newly enriched
+
+            // Update active episode's title & duration from enriched dub OR directly from external metadata
+            // (handles offline playback launched from Downloads where record.anime.dubs was stripped).
             let currentDub = LibraryStore.shared.resolvedDub(for: enriched)
             if let updatedEp = currentDub.sortedEpisodes.first(where: { $0.id == self.episode.id }) {
                 if self.episode.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
@@ -288,8 +295,17 @@ final class PlaybackController: NSObject, ObservableObject {
                 if self.episode.safeDuration == nil {
                     self.episode.duration = updatedEp.duration
                 }
-                self.updateNowPlayingInfo()
             }
+            if let epMeta = external?.episodes[Int(self.episode.ordinal.rounded())] {
+                if self.episode.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
+                   let title = epMeta.title, !title.isEmpty {
+                    self.episode.name = title
+                }
+                if self.episode.safeDuration == nil, let dur = epMeta.durationSeconds {
+                    self.episode.duration = dur
+                }
+            }
+            self.updateNowPlayingInfo()
         }
     }
 
@@ -955,7 +971,8 @@ final class PlaybackController: NSObject, ObservableObject {
     func skip(by delta: Double) {
         seekRelativeSilently(by: delta)
         let sign = delta >= 0 ? "+" : "−"
-        showFeedback("\(sign)\(Int(abs(delta))) сек")
+        let sec = L10n.t("сек", "s")
+        showFeedback("\(sign)\(Int(abs(delta))) \(sec)")
     }
 
     private func seekRelativeSilently(by delta: Double) {
@@ -1468,7 +1485,20 @@ struct PlayerView: View {
                 .onTapGesture { playback.toggleControlsVisibility() }
                 #endif
 
-            // Multi-tap seek bubbles (left / right).
+            // Floating Liquid Glass controls overlay.
+            if playback.controlsVisible && playback.longPressScrub == nil {
+                VStack {
+                    topBar
+                    Spacer()
+                    centerTransport
+                    Spacer()
+                    bottomControls
+                }
+                .padding(.vertical, 10)
+                .transition(.opacity)
+            }
+
+            // Multi-tap seek bubbles (left / right), rendered above transport controls with upward offset when controls are visible.
             if let bubble = playback.multiTapBubble {
                 HStack {
                     if bubble.side == .left {
@@ -1481,18 +1511,24 @@ struct PlayerView: View {
                             .padding(.trailing, 34)
                     }
                 }
+                .offset(y: playback.controlsVisible ? -84 : 0)
+                .zIndex(20)
                 .allowsHitTesting(false)
+                .animation(.spring(response: 0.24, dampingFraction: 0.85), value: playback.controlsVisible)
                 .transition(.scale(scale: 0.88).combined(with: .opacity))
             }
 
-            // Center feedback HUD (aspect fill, OP skipped, volume, etc.).
+            // Seek / action feedback HUD (rendered above center transport controls so it never collides).
             if let feedback = playback.seekFeedback, playback.longPressScrub == nil {
                 Text(feedback)
                     .font(.headline.monospacedDigit())
                     .padding(.horizontal, 20)
                     .padding(.vertical, 10)
                     .shelfGlass(.regular, in: Capsule())
+                    .offset(y: playback.controlsVisible ? -84 : 0)
+                    .zIndex(21)
                     .allowsHitTesting(false)
+                    .animation(.spring(response: 0.24, dampingFraction: 0.85), value: playback.controlsVisible)
                     .transition(.scale(scale: 0.92).combined(with: .opacity))
             }
 
@@ -1506,7 +1542,7 @@ struct PlayerView: View {
                             Text("\(scrub.speed.formatted(.number.precision(.fractionLength(0...2))))×")
                                 .font(.headline.monospacedDigit().bold())
                         }
-                        Text("← медленнее · быстрее →")
+                        Text(L10n.t("← медленнее · быстрее →", "← slower · faster →"))
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.75))
                     }
@@ -1516,21 +1552,9 @@ struct PlayerView: View {
                     .padding(.top, 16)
                     Spacer()
                 }
+                .zIndex(22)
                 .allowsHitTesting(false)
                 .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
-            // Floating Liquid Glass controls overlay.
-            if playback.controlsVisible && playback.longPressScrub == nil {
-                VStack {
-                    topBar
-                    Spacer()
-                    centerTransport
-                    Spacer()
-                    bottomControls
-                }
-                .padding(.vertical, 10)
-                .transition(.opacity)
             }
 
             // Native Liquid Glass skip pill with animated left-to-right progress fill & inline cancel (xmark).
@@ -1787,7 +1811,7 @@ struct PlayerView: View {
             Image(systemName: icon)
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(ShelfStyle.accent)
-            Text("\(sign)\(bubble.totalSeconds) сек")
+            Text("\(sign)\(bubble.totalSeconds) \(L10n.t("сек", "s"))")
                 .font(.headline.monospacedDigit().bold())
         }
         .padding(.horizontal, 18)

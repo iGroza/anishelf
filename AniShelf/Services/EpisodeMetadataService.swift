@@ -15,6 +15,7 @@ actor EpisodeMetadataService {
 
     private let session: URLSession
     private var cache: [Int: ExternalAnimeMeta] = [:]
+    private var fetchedJikanPages: Set<String> = []
     private let maxBytes = 8 * 1024 * 1024
 
     init() {
@@ -25,12 +26,61 @@ actor EpisodeMetadataService {
         session = URLSession(configuration: config)
     }
 
-    func fetchMetadata(malID: Int) async -> ExternalAnimeMeta? {
+    nonisolated static func jikanPage(forEpisode episodeNumber: Int) -> Int {
+        ((max(1, episodeNumber) - 1) / 100) + 1
+    }
+
+    func fetchMetadata(malID: Int, episodeNumber: Int? = nil) async -> ExternalAnimeMeta? {
         guard malID > 0 else { return nil }
-        if let hit = cache[malID] {
-            return hit
+
+        var meta = cache[malID]
+        if meta == nil {
+            if let aniZip = await fetchAniZip(malID: malID) {
+                meta = aniZip
+                cache[malID] = aniZip
+            }
         }
 
+        // Paginated Jikan fallback for long-running series (>100 episodes) if AniZip failed or lacks this episode's title.
+        let targetEp = episodeNumber ?? 1
+        let needsJikanFallback: Bool = {
+            guard let existing = meta else { return true }
+            if let epNum = episodeNumber, epNum > 0 {
+                let title = existing.episodes[epNum]?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return title.isEmpty
+            }
+            return existing.episodes.isEmpty
+        }()
+
+        if needsJikanFallback {
+            let page = Self.jikanPage(forEpisode: targetEp)
+            let pageKey = "\(malID)-p\(page)"
+            if !fetchedJikanPages.contains(pageKey) {
+                fetchedJikanPages.insert(pageKey)
+                let jikanEpisodes = await fetchJikanPage(malID: malID, page: page)
+                if !jikanEpisodes.isEmpty {
+                    var merged = meta ?? ExternalAnimeMeta(episodeCount: nil, episodes: [:])
+                    for (epNum, epMeta) in jikanEpisodes {
+                        if let existing = merged.episodes[epNum] {
+                            let existingTitle = existing.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            merged.episodes[epNum] = ExternalEpisodeMeta(
+                                title: existingTitle.isEmpty ? epMeta.title : existing.title,
+                                durationSeconds: existing.durationSeconds ?? epMeta.durationSeconds
+                            )
+                        } else {
+                            merged.episodes[epNum] = epMeta
+                        }
+                    }
+                    meta = merged
+                    cache[malID] = merged
+                }
+            }
+        }
+
+        return meta
+    }
+
+    private func fetchAniZip(malID: Int) async -> ExternalAnimeMeta? {
         let urlString = "https://api.ani.zip/mappings?mal_id=\(malID)"
         guard let url = URLPolicy.remote(urlString, kind: .api) else { return nil }
 
@@ -49,12 +99,34 @@ actor EpisodeMetadataService {
             }
             let parsed = Self.parseAniZip(data: data)
             if !parsed.episodes.isEmpty || parsed.episodeCount != nil {
-                cache[malID] = parsed
                 return parsed
             }
             return nil
         } catch {
             return nil
+        }
+    }
+
+    private func fetchJikanPage(malID: Int, page: Int) async -> [Int: ExternalEpisodeMeta] {
+        let urlString = "https://api.jikan.moe/v4/anime/\(malID)/episodes?page=\(max(1, page))"
+        guard let url = URLPolicy.remote(urlString, kind: .api) else { return [:] }
+
+        do {
+            let (bytes, response) = try await session.bytes(from: url)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  response.expectedContentLength <= Int64(maxBytes) else {
+                return [:]
+            }
+            var data = Data()
+            for try await byte in bytes {
+                if data.count % 4096 == 0 { try Task.checkCancellation() }
+                guard data.count < maxBytes else { return [:] }
+                data.append(byte)
+            }
+            return Self.parseJikanPage(data: data)
+        } catch {
+            return [:]
         }
     }
 
@@ -95,9 +167,37 @@ actor EpisodeMetadataService {
         return ExternalAnimeMeta(episodeCount: safeCount, episodes: map)
     }
 
+    nonisolated static func parseJikanPage(data: Data) -> [Int: ExternalEpisodeMeta] {
+        struct Response: Decodable {
+            struct Item: Decodable {
+                var mal_id: Int
+                var title: String?
+                var title_romanji: String?
+            }
+            var data: [Item]?
+        }
+
+        guard let decoded = try? JSONDecoder().decode(Response.self, from: data),
+              let items = decoded.data else {
+            return [:]
+        }
+
+        var map: [Int: ExternalEpisodeMeta] = [:]
+        for item in items where item.mal_id > 0 && item.mal_id < 100_000 {
+            let raw = item.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let romaji = item.title_romanji?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let chosen = (raw?.isEmpty == false ? raw : (romaji?.isEmpty == false ? romaji : nil))
+            if let chosen {
+                map[item.mal_id] = ExternalEpisodeMeta(title: chosen, durationSeconds: nil)
+            }
+        }
+        return map
+    }
+
     private nonisolated static func pickTitle(from titles: [String: String]?) -> String? {
         guard let titles else { return nil }
-        for key in ["ru", "en", "x-jat", "ja"] {
+        let order = L10n.isEnglish ? ["en", "ru", "x-jat", "ja"] : ["ru", "en", "x-jat", "ja"]
+        for key in order {
             if let raw = titles[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
                 return raw
             }

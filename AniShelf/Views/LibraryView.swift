@@ -3,11 +3,13 @@ import SwiftUI
 struct LibraryView: View {
     enum ShelfSection: String, CaseIterable, Identifiable {
         case titles
+        case history
         case schedule
         var id: String { rawValue }
         var title: String {
             switch self {
             case .titles: return L10n.t("Мои тайтлы", "My Shelf")
+            case .history: return L10n.t("История", "History")
             case .schedule: return L10n.t("Расписание", "Schedule")
             }
         }
@@ -18,6 +20,7 @@ struct LibraryView: View {
     @State private var selection: PlaybackSelection?
     @State private var section: ShelfSection = .titles
     @State private var airingByMalID: [Int: NextAiringInfo] = [:]
+    @State private var confirmClearHistory = false
 
     private var continued: [PlaybackSelection] {
         var animeByID: [Int: Anime] = [:]
@@ -76,7 +79,7 @@ struct LibraryView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                if !library.subscriptions.isEmpty {
+                if !library.subscriptions.isEmpty || !library.watchHistory.isEmpty {
                     Picker(L10n.t("Раздел полки", "Shelf Section"), selection: $section) {
                         ForEach(ShelfSection.allCases) { item in
                             Text(item.title).tag(item)
@@ -86,10 +89,13 @@ struct LibraryView: View {
                     .padding(.top, 4)
                 }
 
-                if section == .schedule {
-                    scheduleContent
-                } else {
+                switch section {
+                case .titles:
                     titlesContent
+                case .history:
+                    historyContent
+                case .schedule:
+                    scheduleContent
                 }
 
                 if let lastChecked = library.lastChecked {
@@ -119,7 +125,204 @@ struct LibraryView: View {
         .task(id: ongoingMalIDs) {
             await loadAiringSchedule(forceRefresh: false)
         }
+        .confirmationDialog(
+            L10n.t("Очистить историю просмотра?", "Clear Watch History?"),
+            isPresented: $confirmClearHistory,
+            titleVisibility: .visible
+        ) {
+            Button(L10n.t("Очистить историю", "Clear History"), role: .destructive) {
+                ShelfHaptics.impact(.medium)
+                library.clearWatchHistory()
+            }
+            Button(L10n.t("Отмена", "Cancel"), role: .cancel) {}
+        }
         .playerPresentation(selection: $selection)
+    }
+
+    private struct HistoryDayGroup: Identifiable {
+        let id: String
+        let title: String
+        let entries: [WatchHistoryEntry]
+    }
+
+    private var groupedHistory: [HistoryDayGroup] {
+        let cal = Calendar.current
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = library.preferences.language.locale
+        dateFormatter.dateStyle = .medium
+        dateFormatter.timeStyle = .none
+
+        var groups: [HistoryDayGroup] = []
+        var byDayStart: [Date: [WatchHistoryEntry]] = [:]
+        var orderedDays: [Date] = []
+
+        for entry in library.watchHistory {
+            let dayStart = cal.startOfDay(for: entry.watchedAt)
+            if byDayStart[dayStart] == nil {
+                orderedDays.append(dayStart)
+            }
+            byDayStart[dayStart, default: []].append(entry)
+        }
+
+        for day in orderedDays {
+            let title: String
+            if cal.isDateInToday(day) {
+                title = L10n.t("Сегодня", "Today")
+            } else if cal.isDateInYesterday(day) {
+                title = L10n.t("Вчера", "Yesterday")
+            } else {
+                title = dateFormatter.string(from: day)
+            }
+            groups.append(
+                HistoryDayGroup(
+                    id: "\(day.timeIntervalSince1970)",
+                    title: title,
+                    entries: byDayStart[day] ?? []
+                )
+            )
+        }
+        return groups
+    }
+
+    @ViewBuilder
+    private var historyContent: some View {
+        if library.watchHistory.isEmpty {
+            ContentUnavailableView(
+                L10n.t("История пуста", "No Watch History"),
+                systemImage: "clock.arrow.circlepath",
+                description: Text(L10n.t(
+                    "Здесь будут отображаться все просмотренные серии с прогрессом и синхронизацией между устройствами.",
+                    "Episodes you watch will appear here with progress and cross-device iCloud sync."
+                ))
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack {
+                    Text(L10n.t("История просмотра", "Watch History"))
+                        .font(.title3.bold())
+                    Spacer()
+                    Button(role: .destructive) {
+                        confirmClearHistory = true
+                    } label: {
+                        Label(L10n.t("Очистить", "Clear"), systemImage: "trash")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .shelfGlassButton()
+                }
+
+                ForEach(groupedHistory) { group in
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(group.title)
+                            .font(.headline)
+                        ForEach(group.entries) { entry in
+                            historyRow(entry)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func historyRow(_ entry: WatchHistoryEntry) -> some View {
+        Button {
+            ShelfHaptics.impact(.light)
+            Task { await openFromHistory(entry) }
+        } label: {
+            HStack(spacing: 12) {
+                PosterView(url: entry.posterURL)
+                    .frame(width: 50, height: 70)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                    )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(entry.animeTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    let epOrd = Episode.formatOrdinal(entry.episodeNumber)
+                    let epLine = entry.episodeTitle.isEmpty
+                        ? "\(L10n.t("Серия", "Episode")) \(epOrd)"
+                        : "\(L10n.t("Серия", "Episode")) \(epOrd) · \(entry.episodeTitle)"
+                    Text(epLine)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        if let dubName = entry.dubName, !dubName.isEmpty {
+                            Text(dubName)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(ShelfStyle.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .shelfGlass(.clear, in: Capsule())
+                        }
+                        Text("\(formatHistoryTime(entry.positionSeconds)) / \(formatHistoryTime(entry.durationSeconds))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Text(entry.watchedAt.formatted(date: .omitted, time: .shortened))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    ProgressView(value: entry.progressFraction)
+                        .tint(ShelfStyle.accent)
+                }
+
+                Image(systemName: "play.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .shelfGlass(.interactive(ShelfStyle.accent), in: Circle())
+            }
+            .padding(12)
+            .background(ShelfStyle.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button(role: .destructive) {
+                ShelfHaptics.impact(.light)
+                library.removeHistoryEntry(id: entry.id)
+            } label: {
+                Label(L10n.t("Удалить из истории", "Delete from History"), systemImage: "trash")
+            }
+        }
+    }
+
+    private func formatHistoryTime(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    }
+
+    @MainActor
+    private func openFromHistory(_ entry: WatchHistoryEntry) async {
+        var targetAnime = library.subscriptions.first(where: { $0.id == entry.animeID })?.anime
+        if targetAnime == nil || (targetAnime.map { library.resolvedDub(for: $0).sortedEpisodes.isEmpty } ?? true) {
+            if let fetched = try? await AnimeAPI.shared.detail(id: entry.animeID) {
+                targetAnime = fetched
+            }
+        }
+        guard let anime = targetAnime else { return }
+        let episodes = library.resolvedDub(for: anime).sortedEpisodes
+        let ep = episodes.first(where: { $0.id == entry.episodeID })
+            ?? episodes.first(where: { abs($0.ordinal - entry.episodeNumber) < 0.01 })
+            ?? episodes.first
+        guard let ep else { return }
+        selection = PlaybackSelection(anime: anime, episode: ep)
     }
 
     @ViewBuilder
@@ -162,13 +365,7 @@ struct LibraryView: View {
                         AnimeCard(anime: subscription.anime, scheduleBadge: badge)
                     }
                     .buttonStyle(.plain)
-                    .contextMenu {
-                        Button(L10n.t("Убрать с полки", "Remove from Shelf"), systemImage: "minus.circle", role: .destructive) {
-                            ShelfHaptics.impact(.light)
-                            library.unsubscribe(subscription.id)
-                            downloads.cancelAutomatic(animeID: subscription.id)
-                        }
-                    }
+                    .animeCardContextMenu(for: subscription.anime)
                 }
             }
         }

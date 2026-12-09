@@ -527,6 +527,7 @@ enum URLPolicy {
         "api.aniliberty.top",
         "api.aniskip.com",
         "api.ani.zip",
+        "api.jikan.moe",
         "graphql.anilist.co",
         "kodik-add.com",
         "kodik-api.com",
@@ -628,7 +629,7 @@ struct CatalogPagination: Decodable {
     var totalPages: Int
 }
 
-struct PlaybackProgress: Codable, Equatable {
+struct PlaybackProgress: Codable, Equatable, Sendable {
     var seconds: Double
     var duration: Double
     var completed: Bool
@@ -753,6 +754,28 @@ enum DownloadPlanner {
             .prefix(clampedLimit)
         )
     }
+
+    /// Returns all remaining unwatched/in-progress streamable episodes in strict ascending order
+    /// starting from the episode right after the last completed one (or from episode 1 if unwatched),
+    /// skipping any already-downloaded episode IDs.
+    static func remainingEpisodesInOrder(
+        anime: Anime,
+        progress: [String: PlaybackProgress],
+        preferredDubID: String? = nil,
+        alreadyDownloadedIDs: Set<String> = []
+    ) -> [Episode] {
+        let episodes = preferredDubID != nil
+            ? anime.resolvedDub(preferredID: preferredDubID).sortedEpisodes
+            : anime.sortedEpisodes
+        let lastCompletedOrdinal = episodes
+            .filter { progress[$0.id]?.completed == true }
+            .map(\.ordinal)
+            .max()
+        return episodes.filter { episode in
+            let isRemaining = lastCompletedOrdinal == nil || episode.ordinal > lastCompletedOrdinal!
+            return isRemaining && episode.isStreamable && !alreadyDownloadedIDs.contains(episode.id)
+        }
+    }
 }
 
 enum CleanupPlanner {
@@ -808,5 +831,211 @@ enum ProgressSyncMerger {
         if rhs.updatedAt > lhs.updatedAt { return rhs }
         if lhs.completed != rhs.completed { return lhs.completed ? lhs : rhs }
         return lhs.seconds >= rhs.seconds ? lhs : rhs
+    }
+}
+
+struct WatchHistoryEntry: Codable, Identifiable, Equatable, Sendable {
+    var animeID: Int
+    var episodeID: String
+    var animeTitle: String
+    var posterPath: String?
+    var episodeNumber: Double
+    var episodeTitle: String
+    var dubName: String?
+    var positionSeconds: Double
+    var durationSeconds: Double
+    var watchedAt: Date
+
+    var id: String { "\(animeID):\(episodeID)" }
+
+    var posterURL: URL? {
+        URLPolicy.remote(posterPath, kind: .poster)
+    }
+
+    var progressFraction: Double {
+        guard durationSeconds.isFinite, durationSeconds > 0, positionSeconds.isFinite, positionSeconds >= 0 else { return 0 }
+        return min(1, max(0, positionSeconds / durationSeconds))
+    }
+}
+
+struct TimestampedValue<T: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
+    var value: T
+    var updatedAt: Date
+}
+
+struct SyncedSubscription: Codable, Equatable, Sendable {
+    var anime: Anime
+    var updatedAt: Date
+}
+
+struct ICloudSyncState: Codable, Equatable, Sendable {
+    var schemaVersion: Int = 2
+    var updatedAt: Date = Date()
+    var subscriptions: [String: SyncedSubscription] = [:]
+    var deletedSubscriptionDates: [String: Date] = [:]
+    var progress: [String: PlaybackProgress] = [:]
+    var watchHistory: [WatchHistoryEntry] = []
+    var historyClearedAt: Date? = nil
+    var preferredDubByAnime: [String: TimestampedValue<String>] = [:]
+    var episodeSkipOverrides: [String: CustomSkipOverride] = [:]
+    var dubSkipOverrides: [String: CustomSkipOverride] = [:]
+
+    var isEmpty: Bool {
+        subscriptions.isEmpty
+            && deletedSubscriptionDates.isEmpty
+            && progress.isEmpty
+            && watchHistory.isEmpty
+            && preferredDubByAnime.isEmpty
+            && episodeSkipOverrides.isEmpty
+            && dubSkipOverrides.isEmpty
+    }
+
+    init(
+        schemaVersion: Int = 2,
+        updatedAt: Date = Date(),
+        subscriptions: [String: SyncedSubscription] = [:],
+        deletedSubscriptionDates: [String: Date] = [:],
+        progress: [String: PlaybackProgress] = [:],
+        watchHistory: [WatchHistoryEntry] = [],
+        historyClearedAt: Date? = nil,
+        preferredDubByAnime: [String: TimestampedValue<String>] = [:],
+        episodeSkipOverrides: [String: CustomSkipOverride] = [:],
+        dubSkipOverrides: [String: CustomSkipOverride] = [:]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.subscriptions = subscriptions
+        self.deletedSubscriptionDates = deletedSubscriptionDates
+        self.progress = progress
+        self.watchHistory = watchHistory
+        self.historyClearedAt = historyClearedAt
+        self.preferredDubByAnime = preferredDubByAnime
+        self.episodeSkipOverrides = episodeSkipOverrides
+        self.dubSkipOverrides = dubSkipOverrides
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion, updatedAt, subscriptions, deletedSubscriptionDates, progress
+        case watchHistory, historyClearedAt, preferredDubByAnime
+        case episodeSkipOverrides, dubSkipOverrides
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = (try? c.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? 1
+        updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? Date()
+        subscriptions = (try? c.decodeIfPresent([String: SyncedSubscription].self, forKey: .subscriptions)) ?? [:]
+        deletedSubscriptionDates = (try? c.decodeIfPresent([String: Date].self, forKey: .deletedSubscriptionDates)) ?? [:]
+        progress = (try? c.decodeIfPresent([String: PlaybackProgress].self, forKey: .progress)) ?? [:]
+        watchHistory = (try? c.decodeIfPresent([WatchHistoryEntry].self, forKey: .watchHistory)) ?? []
+        historyClearedAt = try? c.decodeIfPresent(Date.self, forKey: .historyClearedAt)
+        preferredDubByAnime = (try? c.decodeIfPresent([String: TimestampedValue<String>].self, forKey: .preferredDubByAnime)) ?? [:]
+        episodeSkipOverrides = (try? c.decodeIfPresent([String: CustomSkipOverride].self, forKey: .episodeSkipOverrides)) ?? [:]
+        dubSkipOverrides = (try? c.decodeIfPresent([String: CustomSkipOverride].self, forKey: .dubSkipOverrides)) ?? [:]
+    }
+}
+
+enum CloudStateMerger {
+    static func merge(
+        local: ICloudSyncState,
+        remote: ICloudSyncState,
+        maxHistory: Int = 500
+    ) -> ICloudSyncState {
+        // 1. Deleted subscription tombstones
+        var tombstones = local.deletedSubscriptionDates
+        for (key, remoteDate) in remote.deletedSubscriptionDates {
+            if let existing = tombstones[key] {
+                if remoteDate > existing { tombstones[key] = remoteDate }
+            } else {
+                tombstones[key] = remoteDate
+            }
+        }
+
+        // 2. Subscriptions: newest updatedAt wins, then apply tombstones
+        var mergedSubs = local.subscriptions
+        for (key, remoteSub) in remote.subscriptions {
+            if let localSub = mergedSubs[key] {
+                if remoteSub.updatedAt > localSub.updatedAt {
+                    mergedSubs[key] = remoteSub
+                }
+            } else {
+                mergedSubs[key] = remoteSub
+            }
+        }
+        for (key, deletedAt) in tombstones {
+            if let sub = mergedSubs[key] {
+                if deletedAt > sub.updatedAt {
+                    mergedSubs.removeValue(forKey: key)
+                } else {
+                    tombstones.removeValue(forKey: key)
+                }
+            }
+        }
+
+        // 3. Progress: reuse ProgressSyncMerger (newest updatedAt, tie-break completed / greater seconds)
+        let mergedProgress = ProgressSyncMerger.merge(local: local.progress, remote: remote.progress)
+
+        // 4. Watch history + historyClearedAt tombstone
+        let clearedAt: Date? = {
+            switch (local.historyClearedAt, remote.historyClearedAt) {
+            case let (l?, r?): return max(l, r)
+            case let (l?, nil): return l
+            case let (nil, r?): return r
+            case (nil, nil): return nil
+            }
+        }()
+
+        var historyByID: [String: WatchHistoryEntry] = [:]
+        for entry in local.watchHistory + remote.watchHistory {
+            if let clearedAt, entry.watchedAt <= clearedAt { continue }
+            if let existing = historyByID[entry.id] {
+                if entry.watchedAt > existing.watchedAt
+                    || (entry.watchedAt == existing.watchedAt && entry.positionSeconds > existing.positionSeconds) {
+                    historyByID[entry.id] = entry
+                }
+            } else {
+                historyByID[entry.id] = entry
+            }
+        }
+        let mergedHistory = Array(
+            historyByID.values
+                .sorted { $0.watchedAt > $1.watchedAt }
+                .prefix(max(1, maxHistory))
+        )
+
+        // 5. Preferred dubs by newest updatedAt
+        var mergedDubs = local.preferredDubByAnime
+        for (key, remoteDub) in remote.preferredDubByAnime {
+            if let localDub = mergedDubs[key] {
+                if remoteDub.updatedAt > localDub.updatedAt {
+                    mergedDubs[key] = remoteDub
+                }
+            } else {
+                mergedDubs[key] = remoteDub
+            }
+        }
+
+        // 6. Skip overrides union merge
+        var mergedEpSkips = remote.episodeSkipOverrides
+        for (key, value) in local.episodeSkipOverrides {
+            mergedEpSkips[key] = value
+        }
+        var mergedDubSkips = remote.dubSkipOverrides
+        for (key, value) in local.dubSkipOverrides {
+            mergedDubSkips[key] = value
+        }
+
+        return ICloudSyncState(
+            schemaVersion: 2,
+            updatedAt: max(local.updatedAt, remote.updatedAt),
+            subscriptions: mergedSubs,
+            deletedSubscriptionDates: tombstones,
+            progress: mergedProgress,
+            watchHistory: mergedHistory,
+            historyClearedAt: clearedAt,
+            preferredDubByAnime: mergedDubs,
+            episodeSkipOverrides: mergedEpSkips,
+            dubSkipOverrides: mergedDubSkips
+        )
     }
 }
