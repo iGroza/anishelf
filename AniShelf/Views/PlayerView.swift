@@ -27,6 +27,10 @@ struct MultiTapBubbleState: Equatable {
 final class PlaybackController: NSObject, ObservableObject {
     @Published var anime: Anime
     let player = AVPlayer()
+    let sharedPlayerLayer = AVPlayerLayer()
+
+    var onPiPDidStart: (() -> Void)?
+    var onPiPRestoreUI: (() -> Void)?
 
     @Published var episode: Episode
     @Published var time: Double = 0
@@ -83,6 +87,7 @@ final class PlaybackController: NSObject, ObservableObject {
     private var recoveryTask: Task<Void, Never>?
     private var aniSkipTask: Task<Void, Never>?
     private var dubsFetchTask: Task<Void, Never>?
+    private var metadataEnrichTask: Task<Void, Never>?
 
     private var previousObservedTime: Double?
     private var currentTapSide: PlayerSeekSide?
@@ -107,7 +112,10 @@ final class PlaybackController: NSObject, ObservableObject {
         super.init()
         player.allowsExternalPlayback = true
         player.automaticallyWaitsToMinimizeStalling = true
+        sharedPlayerLayer.player = player
+        sharedPlayerLayer.videoGravity = .resizeAspect
         isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported()
+        attachPictureInPicture(to: sharedPlayerLayer)
     }
 
     var playableEpisodes: [Episode] {
@@ -195,8 +203,37 @@ final class PlaybackController: NSObject, ObservableObject {
             )
             var updated = self.anime
             updated.dubs = [baseTrack] + kodikDubs
+            updated = MetadataMerger.enrich(anime: updated, external: nil)
             self.anime = updated
             LibraryStore.shared.updateAnime(updated)
+            self.ensureMetadataEnriched()
+        }
+    }
+
+    func ensureMetadataEnriched() {
+        guard metadataEnrichTask == nil, let malID = anime.effectiveMalID else { return }
+        let needsTitles = episode.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+            || anime.availableDubs.contains { dub in dub.episodes.contains { $0.name?.isEmpty ?? true } }
+        guard needsTitles else { return }
+
+        metadataEnrichTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let external = await EpisodeMetadataService.shared.fetchMetadata(malID: malID)
+            guard !Task.isCancelled else { return }
+            let enriched = MetadataMerger.enrich(anime: self.anime, external: external)
+            self.anime = enriched
+            LibraryStore.shared.updateAnime(enriched)
+            // Update active episode's title & duration if newly enriched
+            let currentDub = LibraryStore.shared.resolvedDub(for: enriched)
+            if let updatedEp = currentDub.sortedEpisodes.first(where: { $0.id == self.episode.id }) {
+                if self.episode.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+                    self.episode.name = updatedEp.name
+                }
+                if self.episode.safeDuration == nil {
+                    self.episode.duration = updatedEp.duration
+                }
+                self.updateNowPlayingInfo()
+            }
         }
     }
 
@@ -368,6 +405,7 @@ final class PlaybackController: NSObject, ObservableObject {
         let token = generation
 
         ensureDubsLoaded()
+        ensureMetadataEnriched()
         refreshResolvedTimings()
         if !isRecovery {
             fetchAniSkipForCurrentEpisode(token: token)
@@ -981,7 +1019,7 @@ final class PlaybackController: NSObject, ObservableObject {
         }
     }
 
-    func stop() {
+    func stop(force: Bool = false) {
         save()
         cancelAutoPlayCountdown()
         stopLongPressScrub()
@@ -992,6 +1030,7 @@ final class PlaybackController: NSObject, ObservableObject {
         recoveryTask?.cancel()
         aniSkipTask?.cancel()
         dubsFetchTask?.cancel()
+        metadataEnrichTask?.cancel()
         skipPillMachine.reset()
         skipPillPhase = .hidden
         lastObserverWallClock = nil
@@ -1000,7 +1039,11 @@ final class PlaybackController: NSObject, ObservableObject {
         isStalled = false
         isItemReady = false
         generation = UUID()
-        if !isPiPActive {
+        if force && isPiPActive {
+            pipController?.stopPictureInPicture()
+            isPiPActive = false
+        }
+        if force || !isPiPActive {
             player.pause()
             detachObservers()
             clearRemoteCommands()
@@ -1154,6 +1197,13 @@ extension PlaybackController: AVPictureInPictureControllerDelegate {
         Task { @MainActor in self.isPiPActive = true }
     }
 
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isPiPActive = true
+            self.onPiPDidStart?()
+        }
+    }
+
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
         Task { @MainActor in self.isPiPActive = false }
     }
@@ -1165,6 +1215,7 @@ extension PlaybackController: AVPictureInPictureControllerDelegate {
         Task { @MainActor in
             self.isPiPActive = false
             self.controlsVisible = true
+            self.onPiPRestoreUI?()
             completionHandler(true)
         }
     }
@@ -1174,8 +1225,25 @@ extension PlaybackController: AVPictureInPictureControllerDelegate {
 
 #if os(iOS)
 private final class PlayerLayerUIView: UIView {
-    override class var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    weak var hostedLayer: AVPlayerLayer?
+
+    func attach(_ playerLayer: AVPlayerLayer) {
+        if hostedLayer !== playerLayer || playerLayer.superlayer !== layer {
+            hostedLayer = playerLayer
+            layer.addSublayer(playerLayer)
+        }
+        setNeedsLayout()
+        layoutIfNeeded()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let hostedLayer, hostedLayer.superlayer === layer else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hostedLayer.frame = bounds
+        CATransaction.commit()
+    }
 }
 
 private struct PlayerLayerSurface: UIViewRepresentable {
@@ -1189,8 +1257,8 @@ private struct PlayerLayerSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> PlayerLayerUIView {
         let view = PlayerLayerUIView()
         view.backgroundColor = .black
-        view.playerLayer.player = controller.player
-        view.playerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        controller.sharedPlayerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        view.attach(controller.sharedPlayerLayer)
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         tap.cancelsTouchesInView = false
@@ -1204,21 +1272,16 @@ private struct PlayerLayerSurface: UIViewRepresentable {
         let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
         view.addGestureRecognizer(pinch)
 
-        Task { @MainActor in
-            controller.attachPictureInPicture(to: view.playerLayer)
-        }
         return view
     }
 
     func updateUIView(_ uiView: PlayerLayerUIView, context: Context) {
         context.coordinator.controller = controller
-        if uiView.playerLayer.player !== controller.player {
-            uiView.playerLayer.player = controller.player
-        }
         let targetGravity: AVLayerVideoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
-        if uiView.playerLayer.videoGravity != targetGravity {
-            uiView.playerLayer.videoGravity = targetGravity
+        if controller.sharedPlayerLayer.videoGravity != targetGravity {
+            controller.sharedPlayerLayer.videoGravity = targetGravity
         }
+        uiView.attach(controller.sharedPlayerLayer)
     }
 
     @MainActor
@@ -1274,24 +1337,51 @@ struct AirPlayRoutePicker: UIViewRepresentable {
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
+
+struct MiniPlayerVideoPreview: UIViewRepresentable {
+    let controller: PlaybackController
+
+    func makeUIView(context: Context) -> UIView {
+        let view = PlayerLayerUIView()
+        view.backgroundColor = .black
+        controller.sharedPlayerLayer.videoGravity = .resizeAspectFill
+        view.attach(controller.sharedPlayerLayer)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        guard let host = uiView as? PlayerLayerUIView else { return }
+        controller.sharedPlayerLayer.videoGravity = .resizeAspectFill
+        host.attach(controller.sharedPlayerLayer)
+    }
+}
 #elseif os(macOS)
 private final class PlayerLayerNSView: NSView {
-    let playerLayer = AVPlayerLayer()
+    weak var hostedLayer: AVPlayerLayer?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
-        layer?.addSublayer(playerLayer)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    func attach(_ playerLayer: AVPlayerLayer) {
+        if hostedLayer !== playerLayer || playerLayer.superlayer !== layer {
+            hostedLayer = playerLayer
+            layer?.addSublayer(playerLayer)
+        }
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+
     override func layout() {
         super.layout()
+        guard let hostedLayer, hostedLayer.superlayer === layer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        playerLayer.frame = bounds
+        hostedLayer.frame = bounds
         CATransaction.commit()
     }
 }
@@ -1302,19 +1392,31 @@ private struct PlayerLayerSurface: NSViewRepresentable {
 
     func makeNSView(context: Context) -> PlayerLayerNSView {
         let view = PlayerLayerNSView()
-        view.playerLayer.player = controller.player
-        view.playerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
-        Task { @MainActor in
-            controller.attachPictureInPicture(to: view.playerLayer)
-        }
+        controller.sharedPlayerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        view.attach(controller.sharedPlayerLayer)
         return view
     }
 
     func updateNSView(_ nsView: PlayerLayerNSView, context: Context) {
-        if nsView.playerLayer.player !== controller.player {
-            nsView.playerLayer.player = controller.player
-        }
-        nsView.playerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        controller.sharedPlayerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        nsView.attach(controller.sharedPlayerLayer)
+    }
+}
+
+struct MiniPlayerVideoPreview: NSViewRepresentable {
+    let controller: PlaybackController
+
+    func makeNSView(context: Context) -> NSView {
+        let view = PlayerLayerNSView()
+        controller.sharedPlayerLayer.videoGravity = .resizeAspectFill
+        view.attach(controller.sharedPlayerLayer)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        guard let host = nsView as? PlayerLayerNSView else { return }
+        controller.sharedPlayerLayer.videoGravity = .resizeAspectFill
+        host.attach(controller.sharedPlayerLayer)
     }
 }
 
@@ -1332,16 +1434,24 @@ struct AirPlayRoutePicker: NSViewRepresentable {
 // MARK: - PlayerView
 
 struct PlayerView: View {
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var playback: PlaybackController
+    @ObservedObject var playback: PlaybackController
+    let onMinimize: () -> Void
+    let onClose: () -> Void
+
     @State private var showEpisodePicker = false
     @State private var showSkipEditor = false
 
     private let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
-    init(selection: PlaybackSelection) {
-        _playback = StateObject(wrappedValue: PlaybackController(selection: selection))
+    init(
+        playback: PlaybackController,
+        onMinimize: @escaping () -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.playback = playback
+        self.onMinimize = onMinimize
+        self.onClose = onClose
     }
 
     var body: some View {
@@ -1482,6 +1592,8 @@ struct PlayerView: View {
                     Text(nextEpisode.title)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
                     ShelfGlassContainer(spacing: 12) {
                         HStack(spacing: 12) {
                             Button("Отмена") {
@@ -1561,10 +1673,8 @@ struct PlayerView: View {
         .persistentSystemOverlays(.hidden)
         #endif
         .onAppear {
-            if ProcessInfo.processInfo.arguments.contains("-anishelf-demo-opskip") {
+            if ProcessInfo.processInfo.arguments.contains("-anishelf-demo-opskip") && playback.time < 1 {
                 playback.start(at: 42.5)
-            } else {
-                playback.start()
             }
             if ProcessInfo.processInfo.arguments.contains("-anishelf-player-picker") {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
@@ -1604,7 +1714,6 @@ struct PlayerView: View {
             .frame(minWidth: 460, minHeight: 520)
             #endif
         }
-        .onDisappear { playback.stop() }
         .onReceive(NotificationCenter.default.publisher(for: .aniShelfDemoGestures)) { _ in
             Task { @MainActor in
                 // 1. Multi-tap seek right: 10s -> 15s -> 20s
@@ -1661,7 +1770,7 @@ struct PlayerView: View {
             return .handled
         }
         .onKeyPress(.escape) {
-            dismiss()
+            onMinimize()
             return .handled
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "fF")) { _ in
@@ -1708,15 +1817,27 @@ struct PlayerView: View {
     }
 
     private var topBar: some View {
-        ShelfGlassContainer(spacing: 10) {
-            HStack(spacing: 10) {
+        ShelfGlassContainer(spacing: 8) {
+            HStack(spacing: 8) {
                 Button {
                     ShelfHaptics.impact(.light)
-                    dismiss()
+                    onMinimize()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(.plain)
+                .shelfGlass(.interactive(nil), in: Circle())
+                .accessibilityLabel("Свернуть плеер")
+
+                Button {
+                    ShelfHaptics.impact(.light)
+                    onClose()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.subheadline.weight(.bold))
-                        .frame(width: 38, height: 38)
+                        .frame(width: 36, height: 36)
                 }
                 .buttonStyle(.plain)
                 .shelfGlass(.interactive(nil), in: Circle())
@@ -1731,6 +1852,7 @@ struct PlayerView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                     Spacer(minLength: 0)
                     if playback.isOffline {

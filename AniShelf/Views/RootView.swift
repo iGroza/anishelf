@@ -30,10 +30,10 @@ enum ShelfTab: String, CaseIterable, Identifiable {
 struct RootView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var playbackSession: PlaybackSession
     @State private var selectedTab: ShelfTab? = .catalog
     @State private var iOSTab: ShelfTab = .catalog
     @State private var catalogPath = NavigationPath()
-    @State private var deepLinkPlayer: PlaybackSelection?
     @State private var appliedLaunchRoute = false
 
     private var activeDownloadsCount: Int {
@@ -57,19 +57,55 @@ struct RootView: View {
     }
 
     var body: some View {
-        Group {
-            #if os(macOS)
-            macOSRoot
-            #else
-            iOSRoot
-            #endif
+        ZStack {
+            Group {
+                #if os(macOS)
+                macOSRoot
+                #else
+                iOSRoot
+                #endif
+            }
+            .safeAreaInset(edge: .bottom) {
+                if shouldShowFallbackMiniPlayer, let active = playbackSession.controller {
+                    ActiveMiniPlayerBar(
+                        playback: active,
+                        onExpand: { playbackSession.expand() },
+                        onClose: { playbackSession.close() }
+                    )
+                    .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+
+            if playbackSession.presentation == .expanded, let active = playbackSession.controller {
+                PlayerView(
+                    playback: active,
+                    onMinimize: { playbackSession.minimize() },
+                    onClose: { playbackSession.close() }
+                )
+                .zIndex(100)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .tint(ShelfStyle.accent)
         .preferredColorScheme(.dark)
-        .playerPresentation(selection: $deepLinkPlayer)
         .task {
             await applyLaunchRouteIfPresent()
         }
+    }
+
+    private var shouldShowFallbackMiniPlayer: Bool {
+        guard playbackSession.presentation == .minimized, playbackSession.controller != nil else { return false }
+        #if os(iOS)
+        if #available(iOS 26.1, *) {
+            return false // Shown natively inside tabViewBottomAccessory on iOS 26.1+
+        }
+        return true
+        #else
+        return true
+        #endif
     }
 
     #if os(macOS)
@@ -135,16 +171,23 @@ struct RootView: View {
         }
 
         if #available(iOS 26.1, *) {
+            let hasMinimized = playbackSession.presentation == .minimized && playbackSession.controller != nil
             baseTabView
                 .tabBarMinimizeBehavior(.onScrollDown)
-                .tabViewBottomAccessory(isEnabled: latestContinueWatching != nil) {
-                    if let current = latestContinueWatching {
+                .tabViewBottomAccessory(isEnabled: hasMinimized || latestContinueWatching != nil) {
+                    if hasMinimized, let active = playbackSession.controller {
+                        ActiveMiniPlayerBar(
+                            playback: active,
+                            onExpand: { playbackSession.expand() },
+                            onClose: { playbackSession.close() }
+                        )
+                    } else if let current = latestContinueWatching {
                         ContinueWatchingAccessory(
                             selection: current.selection,
                             progress: current.progress
                         ) {
                             ShelfHaptics.impact(.light)
-                            deepLinkPlayer = current.selection
+                            playbackSession.play(current.selection)
                         }
                     }
                 }
@@ -219,7 +262,7 @@ struct RootView: View {
                     }
                 }
                 if let first = library.resolvedDub(for: anime).sortedEpisodes.first {
-                    deepLinkPlayer = PlaybackSelection(anime: anime, episode: first)
+                    playbackSession.play(PlaybackSelection(anime: anime, episode: first))
                 }
             }
         case "demo-tour":
@@ -230,7 +273,7 @@ struct RootView: View {
             try? await Task.sleep(for: .seconds(3.5))
             if let anime = try? await AnimeAPI.shared.detail(id: animeID),
                let first = anime.sortedEpisodes.first {
-                deepLinkPlayer = PlaybackSelection(anime: anime, episode: first)
+                playbackSession.play(PlaybackSelection(anime: anime, episode: first))
                 try? await Task.sleep(for: .seconds(4.5))
                 NotificationCenter.default.post(name: .aniShelfDemoGestures, object: nil)
             }
@@ -242,6 +285,100 @@ struct RootView: View {
 
 extension Notification.Name {
     static let aniShelfDemoGestures = Notification.Name("AniShelfDemoGestures")
+}
+
+private struct ActiveMiniPlayerBar: View {
+    @ObservedObject var playback: PlaybackController
+    let onExpand: () -> Void
+    let onClose: () -> Void
+
+    private var fraction: Double {
+        guard playback.duration > 0 else { return 0 }
+        return min(1, max(0, playback.time / playback.duration))
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            // Keep the shared AVPlayerLayer mounted even while minimized so PiP stays alive.
+            ZStack {
+                if playback.isPiPActive {
+                    PosterView(url: playback.anime.posterURL)
+                    MiniPlayerVideoPreview(controller: playback)
+                        .frame(width: 1, height: 1)
+                        .opacity(0.01)
+                } else {
+                    MiniPlayerVideoPreview(controller: playback)
+                }
+            }
+            .frame(width: 56, height: 34)
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+            )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(playback.anime.title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text(playback.episode.title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                ProgressView(value: fraction)
+                    .tint(ShelfStyle.accent)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                ShelfHaptics.impact(.light)
+                playback.togglePlayPause()
+            } label: {
+                Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(playback.isPlaying ? "Пауза" : "Воспроизвести")
+
+            if playback.isPiPSupported {
+                Button {
+                    ShelfHaptics.impact(.light)
+                    playback.togglePictureInPicture()
+                } label: {
+                    Image(systemName: playback.isPiPActive ? "pip.exit" : "pip.enter")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(playback.isPiPActive ? ShelfStyle.accent : .white)
+                        .frame(width: 28, height: 30)
+                }
+                .buttonStyle(.plain)
+                .disabled(!playback.isPiPPossible && !playback.isPiPActive)
+                .accessibilityLabel("Картинка в картинке")
+            }
+
+            Button {
+                ShelfHaptics.impact(.light)
+                onClose()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 30)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Закрыть плеер")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            ShelfHaptics.impact(.light)
+            onExpand()
+        }
+    }
 }
 
 private struct ContinueWatchingAccessory: View {
@@ -406,13 +543,11 @@ struct ShelfErrorView: View {
 extension View {
     @ViewBuilder
     func playerPresentation(selection: Binding<PlaybackSelection?>) -> some View {
-        #if os(iOS)
-        self.fullScreenCover(item: selection) { PlayerView(selection: $0) }
-        #else
-        self.sheet(item: selection) {
-            PlayerView(selection: $0)
-                .frame(minWidth: 920, idealWidth: 1100, minHeight: 580, idealHeight: 700)
+        self.onChange(of: selection.wrappedValue?.id) { _, _ in
+            if let chosen = selection.wrappedValue {
+                PlaybackSession.shared.play(chosen)
+                selection.wrappedValue = nil
+            }
         }
-        #endif
     }
 }

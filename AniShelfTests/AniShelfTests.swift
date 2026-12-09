@@ -888,6 +888,128 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(sm3.phase, .manualOnly(kind: .opening, target: 125))
     }
 
+    // MARK: - BRAIN-NOTE-14: AniZip Parsing & Multi-Source Metadata Enrichment
+
+    func testAniZipParsingAndMetadataMergerPriority() {
+        let aniZipJSON = """
+        {
+          "episodeCount": 1184,
+          "episodes": {
+            "1": {
+              "title": { "en": "I'm Luffy!", "ru": "Я — Луффи!" },
+              "runtime": 25
+            },
+            "293": {
+              "title": {
+                "ja": "泡使いカリファ!",
+                "en": "Bubble Master Kalifa!",
+                "ru": "Повелительница пузырей Калифа! Нами в мыльной ловушке",
+                "x-jat": "Awa Tsukai Kalifa!"
+              },
+              "runtime": 25,
+              "length": 25
+            },
+            "294": {
+              "title": { "en": "Resounding Bad News!", "x-jat": "Hibikiwataru Kyouhou!" },
+              "length": 24
+            },
+            "S1": {
+              "title": { "en": "Special" },
+              "runtime": 45
+            }
+          }
+        }
+        """
+        let meta = EpisodeMetadataService.parseAniZip(data: Data(aniZipJSON.utf8))
+        XCTAssertEqual(meta.episodeCount, 1184)
+        XCTAssertEqual(meta.episodes[293]?.title, "Повелительница пузырей Калифа! Нами в мыльной ловушке")
+        XCTAssertEqual(meta.episodes[293]?.durationSeconds, 1500)
+        XCTAssertEqual(meta.episodes[294]?.title, "Resounding Bad News!")
+        XCTAssertEqual(meta.episodes[294]?.durationSeconds, 1440)
+        XCTAssertNil(meta.episodes[0]) // S1 skipped
+
+        // Priority: current episode > sibling dub (AniLibria) > AniZip
+        var alEp1 = makeEpisode(id: "al-1", ordinal: 1, duration: 1505)
+        alEp1.name = "Я — Луффи! Будущий король пиратов! (AniLibria)"
+
+        let kodikEp1 = makeEpisode(id: "k-1", ordinal: 1, hls720: nil, duration: nil) // inherits AniLibria
+        var kodikEp2 = makeEpisode(id: "k-2", ordinal: 2, hls720: nil, duration: 1480)
+        kodikEp2.name = "Собственное название текущей озвучки" // MUST NOT be overwritten
+        let kodikEp293 = makeEpisode(id: "k-293", ordinal: 293, hls720: nil, duration: nil) // inherits AniZip ru
+        let kodikEp294 = makeEpisode(id: "k-294", ordinal: 294, hls720: nil, duration: nil) // inherits AniZip en
+
+        var anime = makeAnime(id: 10290, episodes: [alEp1])
+        anime.episodesTotal = nil
+        anime.dubs = [
+            DubTrack(id: "aniliberty-default", title: "AniLibria", source: "AniLiberty", episodes: [alEp1]),
+            DubTrack(id: "kodik-739", title: "Animedia", source: "Kodik", episodes: [kodikEp1, kodikEp2, kodikEp293, kodikEp294])
+        ]
+
+        let enriched = MetadataMerger.enrich(anime: anime, external: meta)
+        XCTAssertEqual(enriched.episodesTotal, 1184)
+
+        let animedia = enriched.dubs!.first(where: { $0.id == "kodik-739" })!.episodes
+        XCTAssertEqual(animedia[0].name, "Я — Луффи! Будущий король пиратов! (AniLibria)")
+        XCTAssertEqual(animedia[0].duration, 1505)
+        XCTAssertEqual(animedia[1].name, "Собственное название текущей озвучки")
+        XCTAssertEqual(animedia[1].duration, 1480)
+        XCTAssertEqual(animedia[2].name, "Повелительница пузырей Калифа! Нами в мыльной ловушке")
+        XCTAssertEqual(animedia[2].duration, 1500)
+        XCTAssertEqual(animedia[3].name, "Resounding Bad News!")
+        XCTAssertEqual(animedia[3].duration, 1440)
+
+        // mergingDubs preserves enriched titles & durations across an AniLiberty refresh (dubs == nil)
+        var freshAniLiberty = makeAnime(id: 10290, episodes: [makeEpisode(id: "al-1", ordinal: 1, duration: nil)])
+        freshAniLiberty.episodesTotal = nil
+        let merged = freshAniLiberty.mergingDubs(from: enriched)
+        XCTAssertEqual(merged.episodesTotal, 1184)
+        XCTAssertEqual(merged.episodes?.first?.name, "Я — Луффи! Будущий король пиратов! (AniLibria)")
+        XCTAssertEqual(merged.dubs?.first(where: { $0.id == "kodik-739" })?.episodes[2].name, "Повелительница пузырей Калифа! Нами в мыльной ловушке")
+    }
+
+    // MARK: - BRAIN-NOTE-15: Shared PlaybackSession & PiP Auto-Minimize Transitions
+
+    @MainActor
+    func testPlaybackSessionMinimizePiPRestoreAndCloseTransitions() {
+        let ep1 = makeEpisode(id: "pip-ep-1", ordinal: 1)
+        let anime = makeAnime(id: 5050, episodes: [ep1])
+        let session = PlaybackSession()
+
+        XCTAssertEqual(session.presentation, .hidden)
+        XCTAssertNil(session.controller)
+
+        // Open episode -> expanded
+        session.play(PlaybackSelection(anime: anime, episode: ep1), autoStart: false)
+        XCTAssertEqual(session.presentation, .expanded)
+        XCTAssertEqual(session.controller?.episode.id, ep1.id)
+
+        // Minimize manually -> minimized while preserving active controller & episode
+        session.minimize()
+        XCTAssertEqual(session.presentation, .minimized)
+        XCTAssertEqual(session.controller?.episode.id, ep1.id)
+
+        // Expand back -> expanded without recreating controller
+        let controllerBeforeExpand = session.controller
+        session.expand()
+        XCTAssertEqual(session.presentation, .expanded)
+        XCTAssertTrue(session.controller === controllerBeforeExpand)
+
+        // System PiP starts -> auto-minimizes so user can browse app
+        session.handlePiPStarted()
+        XCTAssertEqual(session.presentation, .minimized)
+        XCTAssertTrue(session.controller === controllerBeforeExpand)
+
+        // System PiP restore UI -> re-expands seamlessly
+        session.handlePiPRestoreUI()
+        XCTAssertEqual(session.presentation, .expanded)
+        XCTAssertTrue(session.controller === controllerBeforeExpand)
+
+        // Explicit close -> stops playback and hides
+        session.close()
+        XCTAssertEqual(session.presentation, .hidden)
+        XCTAssertNil(session.controller)
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")
