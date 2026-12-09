@@ -6,6 +6,8 @@ struct DetailView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @State private var anime: Anime?
     @State private var loading = false
+    @State private var loadingDubs = false
+    @State private var dubsError: String?
     @State private var error: String?
     @State private var selection: PlaybackSelection?
     @State private var expandedDescription = false
@@ -261,13 +263,46 @@ struct DetailView: View {
     }
 
     private func episodes(_ anime: Anime) -> some View {
-        EpisodePickerView(
-            anime: anime,
-            currentEpisodeID: nil,
-            isSheetMode: false,
-            initialQuery: initialPickerQuery
-        ) { episode in
-            selection = PlaybackSelection(anime: anime, episode: episode)
+        VStack(alignment: .leading, spacing: 10) {
+            if loadingDubs {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Ищем озвучки…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .shelfGlass(.clear, in: Capsule())
+            } else if let dubsError, anime.availableDubs.count <= 1, anime.shikimori?.id != nil {
+                Button {
+                    ShelfHaptics.impact(.light)
+                    Task { await loadKodikDubs(for: anime, forceRefresh: true) }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Text("Озвучки Kodik не загрузились · Повторить")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .shelfGlass(.clear, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(dubsError)
+            }
+
+            EpisodePickerView(
+                anime: anime,
+                currentEpisodeID: nil,
+                isSheetMode: false,
+                initialQuery: initialPickerQuery
+            ) { episode in
+                selection = PlaybackSelection(anime: anime, episode: episode)
+            }
         }
     }
 
@@ -280,40 +315,60 @@ struct DetailView: View {
                 ?? downloads.records.first(where: { $0.anime.id == animeID })?.anime
         }
         do {
-            var result = try await AnimeAPI.shared.detail(id: animeID)
+            let fetched = try await AnimeAPI.shared.detail(id: animeID)
             try Task.checkCancellation()
-            anime = result
+            let cachedExisting = anime ?? library.subscriptions.first(where: { $0.id == animeID })?.anime
+            let merged = fetched.mergingDubs(from: cachedExisting)
+            anime = merged
             error = nil
-            library.updateAnime(result)
+            library.updateAnime(merged)
 
-            if let shikiID = result.shikimori?.id {
-                let kodikDubs = await KodikService.shared.fetchDubTracks(shikimoriID: shikiID)
-                try Task.checkCancellation()
-                if !kodikDubs.isEmpty {
-                    let baseTrack = DubTrack(
-                        id: "aniliberty-default",
-                        title: "AniLibria",
-                        source: "AniLiberty",
-                        episodes: result.sortedEpisodes
-                    )
-                    result.dubs = [baseTrack] + kodikDubs
-                    anime = result
-                    library.updateAnime(result)
+            await loadKodikDubs(for: merged, forceRefresh: false)
+        } catch is CancellationError {
+        } catch {
+            if !Task.isCancelled { self.error = error.localizedDescription }
+        }
+    }
 
-                    let args = ProcessInfo.processInfo.arguments
-                    if let idx = args.firstIndex(of: "-anishelf-select-dub"), idx + 1 < args.count {
-                        let targetDub = args[idx + 1]
-                        if let matched = result.availableDubs.first(where: {
-                            $0.title.localizedCaseInsensitiveContains(targetDub)
-                        }) {
-                            library.setPreferredDub(matched.id, for: result.id)
-                        }
+    private func loadKodikDubs(for baseAnime: Anime, forceRefresh: Bool) async {
+        guard let shikiID = baseAnime.shikimori?.id else { return }
+        loadingDubs = true
+        dubsError = nil
+        defer { loadingDubs = false }
+
+        do {
+            let kodikDubs = try await KodikService.shared.fetchDubTracksThrowing(
+                shikimoriID: shikiID,
+                forceRefresh: forceRefresh
+            )
+            try Task.checkCancellation()
+            if !kodikDubs.isEmpty {
+                var updated = anime ?? baseAnime
+                let baseTrack = DubTrack(
+                    id: "aniliberty-default",
+                    title: "AniLibria",
+                    source: "AniLiberty",
+                    episodes: updated.sortedEpisodes
+                )
+                updated.dubs = [baseTrack] + kodikDubs
+                anime = updated
+                library.updateAnime(updated)
+
+                let args = ProcessInfo.processInfo.arguments
+                if let idx = args.firstIndex(of: "-anishelf-select-dub"), idx + 1 < args.count {
+                    let targetDub = args[idx + 1]
+                    if let matched = updated.availableDubs.first(where: {
+                        $0.title.localizedCaseInsensitiveContains(targetDub)
+                    }) {
+                        library.setPreferredDub(matched.id, for: updated.id)
                     }
                 }
             }
         } catch is CancellationError {
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled {
+                dubsError = error.localizedDescription
+            }
         }
     }
 }

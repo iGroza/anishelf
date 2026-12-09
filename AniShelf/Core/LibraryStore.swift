@@ -89,7 +89,7 @@ final class LibraryStore: ObservableObject {
 
     func updateAnime(_ anime: Anime) {
         guard let index = subscriptions.firstIndex(where: { $0.id == anime.id }) else { return }
-        subscriptions[index].anime = anime
+        subscriptions[index].anime = anime.mergingDubs(from: subscriptions[index].anime)
         save()
     }
 
@@ -194,9 +194,30 @@ final class LibraryStore: ObservableObject {
         for id in ids {
             if Task.isCancelled { return }
             do {
-                let anime = try await AnimeAPI.shared.detail(id: id)
+                var anime = try await AnimeAPI.shared.detail(id: id)
                 try Task.checkCancellation()
                 updateAnime(anime)
+
+                // Preserve cached Kodik dubs (handled by updateAnime); if this subscribed title
+                // has a shikimori ID and either lacks Kodik dubs or prefers a Kodik dub, refresh Kodik too.
+                if let shikiID = anime.shikimori?.id {
+                    let currentSub = subscriptions.first(where: { $0.id == id })?.anime
+                    let hasKodikDubs = currentSub?.dubs?.contains(where: { $0.id != "aniliberty-default" }) == true
+                    let prefersKodik = preferredDubByAnime[id]?.hasPrefix("kodik-") == true
+                    if !hasKodikDubs || prefersKodik {
+                        let kodikDubs = await KodikService.shared.fetchDubTracks(shikimoriID: shikiID)
+                        if !Task.isCancelled, !kodikDubs.isEmpty {
+                            let baseTrack = DubTrack(
+                                id: "aniliberty-default",
+                                title: "AniLibria",
+                                source: "AniLiberty",
+                                episodes: anime.sortedEpisodes
+                            )
+                            anime.dubs = [baseTrack] + kodikDubs
+                            updateAnime(anime)
+                        }
+                    }
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -217,7 +238,8 @@ final class LibraryStore: ObservableObject {
             let window = DownloadPlanner.window(
                 anime: subscription.anime,
                 progress: progress,
-                limit: preferences.lookAhead
+                limit: preferences.lookAhead,
+                preferredDubID: preferredDubByAnime[subscription.id]
             )
             DownloadManager.shared.syncAutomaticWindow(
                 animeID: subscription.id,

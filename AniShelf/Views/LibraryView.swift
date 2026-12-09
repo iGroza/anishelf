@@ -10,7 +10,7 @@ struct LibraryView: View {
         for record in downloads.records { animeByID[record.anime.id] = record.anime }
         for subscription in library.subscriptions { animeByID[subscription.id] = subscription.anime }
         return animeByID.values.flatMap { anime in
-            anime.sortedEpisodes.compactMap { episode -> PlaybackSelection? in
+            library.resolvedDub(for: anime).sortedEpisodes.compactMap { episode -> PlaybackSelection? in
                 guard let progress = library.progressFor(episode),
                       !progress.completed,
                       progress.seconds > 0 else { return nil }

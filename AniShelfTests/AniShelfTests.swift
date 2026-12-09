@@ -636,6 +636,48 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(onDisk.preferredDubByAnime?[10290], "kodik-828")
     }
 
+    // MARK: - Regression: BRAIN-NOTE-8 Kodik Dubs Preserved Across AniLiberty Refresh
+
+    @MainActor
+    func testUpdateAnimePreservesCachedKodikDubsAndStaysOnPreferredDub() throws {
+        let testFile = "library-dubs-regression-\(UUID().uuidString).json"
+        let fileURL = DiskStore.directory.appendingPathComponent(testFile)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let alEp1 = makeEpisode(id: "al-1", ordinal: 1)
+        let alEp2 = makeEpisode(id: "al-2", ordinal: 2)
+        let animediaEps = [makeEpisode(id: "k739-1", ordinal: 1, hls720: nil), makeEpisode(id: "k739-500", ordinal: 500, hls720: nil)]
+        let shachiEps = [makeEpisode(id: "k828-1069", ordinal: 1069, hls720: nil)]
+
+        var initial = makeAnime(id: 10290, episodes: [alEp1])
+        initial.dubs = [
+            DubTrack(id: "aniliberty-default", title: "AniLibria", source: "AniLiberty", episodes: [alEp1]),
+            DubTrack(id: "kodik-739", title: "Animedia", source: "Kodik", episodes: animediaEps),
+            DubTrack(id: "kodik-828", title: "Shachiburi", source: "Kodik", episodes: shachiEps)
+        ]
+
+        let store = LibraryStore(storageName: testFile, startICloudSync: false)
+        store.subscribe(initial)
+        store.setPreferredDub("kodik-739", for: 10290)
+
+        // Simulate AniLiberty refresh returning dubs == nil with a new episode (alEp2)
+        let freshFromAniLiberty = makeAnime(id: 10290, episodes: [alEp1, alEp2])
+        XCTAssertNil(freshFromAniLiberty.dubs)
+        store.updateAnime(freshFromAniLiberty)
+
+        let updated = try XCTUnwrap(store.subscriptions.first(where: { $0.id == 10290 })?.anime)
+        XCTAssertEqual(updated.availableDubs.count, 3)
+        XCTAssertEqual(updated.availableDubs.first(where: { $0.id == "aniliberty-default" })?.sortedEpisodes.count, 2)
+        XCTAssertEqual(store.resolvedDub(for: updated).id, "kodik-739")
+        XCTAssertEqual(store.resolvedDub(for: updated).sortedEpisodes.count, 2)
+
+        // Reload from disk to confirm persistence
+        let reloaded = LibraryStore(storageName: testFile, startICloudSync: false)
+        let persisted = try XCTUnwrap(reloaded.subscriptions.first(where: { $0.id == 10290 })?.anime)
+        XCTAssertEqual(persisted.availableDubs.count, 3)
+        XCTAssertEqual(reloaded.resolvedDub(for: persisted).id, "kodik-739")
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

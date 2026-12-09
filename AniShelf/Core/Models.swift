@@ -97,6 +97,30 @@ struct Anime: Codable, Identifiable, Hashable {
         }
         return tracks[0]
     }
+
+    /// Merges freshly fetched AniLiberty metadata (`dubs == nil`) with previously cached
+    /// non-AniLiberty dub tracks (e.g. Kodik), refreshing the AniLibria track's episodes.
+    func mergingDubs(from existing: Anime?) -> Anime {
+        var copy = self
+        if let incomingDubs = dubs, !incomingDubs.isEmpty {
+            return copy
+        }
+        guard let existingDubs = existing?.dubs, !existingDubs.isEmpty else {
+            return copy
+        }
+        let externalDubs = existingDubs.filter { $0.id != "aniliberty-default" }
+        guard !externalDubs.isEmpty else {
+            return copy
+        }
+        let refreshedBase = DubTrack(
+            id: "aniliberty-default",
+            title: "AniLibria",
+            source: "AniLiberty",
+            episodes: sortedEpisodes
+        )
+        copy.dubs = [refreshedBase] + externalDubs
+        return copy
+    }
 }
 
 struct ScheduleEntry: Decodable, Identifiable, Hashable {
@@ -375,8 +399,15 @@ struct PlaybackSelection: Identifiable {
 
 enum DownloadPlanner {
     /// Count actual playable episodes, not ordinal arithmetic (specials and gaps are valid).
-    static func window(anime: Anime, progress: [String: PlaybackProgress], limit: Int) -> [Episode] {
-        let episodes = anime.sortedEpisodes
+    static func window(
+        anime: Anime,
+        progress: [String: PlaybackProgress],
+        limit: Int,
+        preferredDubID: String? = nil
+    ) -> [Episode] {
+        let episodes = preferredDubID != nil
+            ? anime.resolvedDub(preferredID: preferredDubID).sortedEpisodes
+            : anime.sortedEpisodes
         let lastCompletedOrdinal = episodes
             .filter { progress[$0.id]?.completed == true }
             .map(\.ordinal)

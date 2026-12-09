@@ -45,7 +45,7 @@ struct RootView: View {
         for record in downloads.records { animeByID[record.anime.id] = record.anime }
         for subscription in library.subscriptions { animeByID[subscription.id] = subscription.anime }
         return animeByID.values.flatMap { anime in
-            anime.sortedEpisodes.compactMap { episode -> (PlaybackSelection, PlaybackProgress)? in
+            library.resolvedDub(for: anime).sortedEpisodes.compactMap { episode -> (PlaybackSelection, PlaybackProgress)? in
                 guard let prog = library.progressFor(episode),
                       !prog.completed,
                       prog.seconds > 0 else { return nil }

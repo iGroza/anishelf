@@ -35,31 +35,38 @@ actor KodikService {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 40
+        config.httpCookieAcceptPolicy = .always
+        config.httpShouldSetCookies = true
         config.httpAdditionalHeaders = [
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
         ]
         session = URLSession(configuration: config)
     }
 
-    func fetchDubTracks(shikimoriID: Int) async -> [DubTrack] {
+    func fetchDubTracks(shikimoriID: Int, forceRefresh: Bool = false) async -> [DubTrack] {
+        (try? await fetchDubTracksThrowing(shikimoriID: shikimoriID, forceRefresh: forceRefresh)) ?? []
+    }
+
+    func fetchDubTracksThrowing(shikimoriID: Int, forceRefresh: Bool = false) async throws -> [DubTrack] {
         guard shikimoriID > 0 else { return [] }
-        if let cached = cachedDubsByShikimori[shikimoriID] {
+        if !forceRefresh, let cached = cachedDubsByShikimori[shikimoriID] {
             return cached
         }
-        do {
-            let token = try await publicToken()
-            guard let embedURL = try await fetchEmbedURL(shikimoriID: shikimoriID, token: token) else {
-                return []
-            }
-            let html = try await fetchText(url: embedURL)
-            let tracks = Self.parseTranslations(from: html, shikimoriID: shikimoriID)
-            if !tracks.isEmpty {
-                cachedDubsByShikimori[shikimoriID] = tracks
-            }
-            return tracks
-        } catch {
+        if forceRefresh {
+            cachedToken = nil
+            cachedDubsByShikimori.removeValue(forKey: shikimoriID)
+        }
+        let token = try await publicToken()
+        guard let embedURL = try await fetchEmbedURL(shikimoriID: shikimoriID, token: token) else {
             return []
         }
+        let html = try await fetchText(url: embedURL)
+        let tracks = Self.parseTranslations(from: html, shikimoriID: shikimoriID)
+        if !tracks.isEmpty {
+            cachedDubsByShikimori[shikimoriID] = tracks
+        }
+        return tracks
     }
 
     func resolveStream(for ref: KodikEpisodeRef, preferredQuality: VideoQuality) async throws -> ResolvedKodikStream {
