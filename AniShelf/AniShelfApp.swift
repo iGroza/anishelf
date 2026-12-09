@@ -18,9 +18,11 @@ struct AniShelfApp: App {
                 .environmentObject(DownloadManager.shared)
                 .environmentObject(ICloudProgressSync.shared)
                 .environmentObject(PlaybackSession.shared)
+                .environmentObject(EpisodeNotificationService.shared)
                 .preferredColorScheme(.dark)
                 .task {
                     guard !Self.isTesting else { return }
+                    EpisodeNotificationService.shared.configureDelegate()
                     await DownloadManager.shared.reconcile()
                     await LibraryStore.shared.refreshSubscriptions()
                     #if os(iOS)
@@ -61,6 +63,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         BackgroundRefresh.register()
+        EpisodeNotificationService.shared.configureDelegate()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         return true
     }

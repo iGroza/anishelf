@@ -31,6 +31,7 @@ struct RootView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var playbackSession: PlaybackSession
+    @EnvironmentObject private var notifications: EpisodeNotificationService
     @State private var selectedTab: ShelfTab? = .catalog
     @State private var iOSTab: ShelfTab = .catalog
     @State private var catalogPath = NavigationPath()
@@ -101,6 +102,16 @@ struct RootView: View {
         .preferredColorScheme(.dark)
         .task {
             await applyLaunchRouteIfPresent()
+        }
+        .onChange(of: notifications.pendingOpenAnimeID) { _, animeID in
+            guard let animeID else { return }
+            if playbackSession.presentation == .expanded {
+                playbackSession.minimize()
+            }
+            selectedTab = .catalog
+            iOSTab = .catalog
+            catalogPath = NavigationPath([animeID])
+            notifications.pendingOpenAnimeID = nil
         }
     }
 

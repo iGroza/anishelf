@@ -1,11 +1,16 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 struct SettingsView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var icloud: ICloudProgressSync
+    @EnvironmentObject private var notifications: EpisodeNotificationService
     @State private var cacheClearedNotice = false
     @State private var confirmDeleteAllDownloads = false
+    @State private var testNotificationSent = false
 
     var body: some View {
         Form {
@@ -57,6 +62,74 @@ struct SettingsView: View {
                 Text("iCloud Drive")
             } footer: {
                 Text("Через iCloud Drive синхронизируется только прогресс просмотра (JSON). Скачанные видео хранятся исключительно на устройстве и исключены из резервных копий iCloud.")
+            }
+            .listRowBackground(ShelfStyle.card)
+
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: notificationStatusIcon)
+                        .foregroundStyle(notificationStatusActive ? ShelfStyle.accent : .secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Статус уведомлений")
+                        Text(notificationStatusSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(notificationStatusPill)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .shelfGlass(
+                            notificationStatusActive ? .tinted(ShelfStyle.accent) : .clear,
+                            in: Capsule()
+                        )
+                }
+
+                Toggle("Новые серии", isOn: $library.preferences.notifyNewEpisodes)
+
+                Toggle("Напоминать по расписанию", isOn: $library.preferences.notifyAiringSchedule)
+                    .disabled(!library.preferences.notifyNewEpisodes)
+
+                if notifications.authorizationStatus == .denied {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Доступ к уведомлениям отключён в системных настройках.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        #if os(iOS)
+                        Button("Открыть настройки") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                        #endif
+                    }
+                }
+
+                if notifications.scheduledAiringCount > 0 {
+                    LabeledContent("Запланировано серий", value: "\(notifications.scheduledAiringCount)")
+                }
+
+                Button("Проверить уведомление") {
+                    ShelfHaptics.impact(.light)
+                    Task {
+                        let sent = await notifications.sendTestNotification()
+                        if sent {
+                            testNotificationSent = true
+                        }
+                    }
+                }
+
+                if testNotificationSent {
+                    Text("Тестовое уведомление придёт через 3 секунды")
+                        .font(.caption)
+                        .foregroundStyle(ShelfStyle.accent)
+                }
+            } header: {
+                Text("Уведомления")
+            } footer: {
+                Text("Мгновенные уведомления при появлении новой серии в выбранной озвучке при обновлении полки и напоминания по расписанию выхода онгоингов.")
             }
             .listRowBackground(ShelfStyle.card)
 
@@ -156,7 +229,23 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
         .shelfBackground()
         .navigationTitle("Настройки")
-        .onAppear { downloads.refreshStorageStats() }
+        .onAppear {
+            downloads.refreshStorageStats()
+            Task { await notifications.refreshStatus() }
+        }
+        .onChange(of: library.preferences.notifyNewEpisodes) { _, isEnabled in
+            Task {
+                if isEnabled && notifications.authorizationStatus == .notDetermined {
+                    _ = await notifications.requestAuthorizationIfNeeded()
+                }
+                await library.rescheduleAiringNotifications(forceRefreshSchedule: false)
+            }
+        }
+        .onChange(of: library.preferences.notifyAiringSchedule) { _, _ in
+            Task {
+                await library.rescheduleAiringNotifications(forceRefreshSchedule: false)
+            }
+        }
         .confirmationDialog(
             "Удалить все загрузки?",
             isPresented: $confirmDeleteAllDownloads,
@@ -176,6 +265,36 @@ struct SettingsView: View {
         .onChange(of: library.preferences.allowsCellular) { _, _ in
             Task { await downloads.reconcile() }
         }
+    }
+
+    private var notificationStatusActive: Bool {
+        library.preferences.notifyNewEpisodes && notifications.isAuthorized
+    }
+
+    private var notificationStatusIcon: String {
+        notificationStatusActive ? "bell.badge.fill" : "bell.slash"
+    }
+
+    private var notificationStatusPill: String {
+        if notifications.authorizationStatus == .denied {
+            return "Нет доступа"
+        }
+        if !library.preferences.notifyNewEpisodes {
+            return "Выключено"
+        }
+        return notifications.isAuthorized ? "Активно" : "Не запрошено"
+    }
+
+    private var notificationStatusSubtitle: String {
+        if notifications.authorizationStatus == .denied {
+            return "Разрешите уведомления в настройках системы"
+        }
+        if !library.preferences.notifyNewEpisodes {
+            return "Уведомления о новых сериях отключены"
+        }
+        return notifications.isAuthorized
+            ? "Уведомления разрешены системой"
+            : "Запросим разрешение при включении или проверке"
     }
 
     private var platformLabel: String {

@@ -1358,6 +1358,123 @@ final class AniShelfTests: XCTestCase {
         XCTAssertNil(entryFromFallback?.timeLabel)
     }
 
+    // MARK: - BRAIN-NOTE-25: Episode Notifications & Backward-Compatible Preferences
+
+    func testPreferencesBackwardCompatibleNotificationDecoding() throws {
+        // Legacy library.json Preferences without notifyNewEpisodes / notifyAiringSchedule
+        let legacyJSON = """
+        {
+          "quality": "p1080",
+          "allowsCellular": false,
+          "lookAhead": 25,
+          "autoPlayNext": true,
+          "autoSkipIntro": true,
+          "autoSkipOutro": false,
+          "autoCleanupWatched": true
+        }
+        """
+        let decoded = try JSONDecoder().decode(Preferences.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.quality, .p1080)
+        XCTAssertEqual(decoded.lookAhead, 25)
+        XCTAssertTrue(decoded.notifyNewEpisodes, "Missing notifyNewEpisodes should default to true")
+        XCTAssertTrue(decoded.notifyAiringSchedule, "Missing notifyAiringSchedule should default to true")
+    }
+
+    func testEpisodeNotificationPlannerDetectsNewEpisodesAndDeduplicates() {
+        let ep10 = makeEpisode(id: "ep-10", ordinal: 10)
+        var ep11 = makeEpisode(id: "ep-11", ordinal: 11)
+        ep11.name = "Пробуждение"
+        let ep12 = makeEpisode(id: "ep-12", ordinal: 12)
+        let ep13 = makeEpisode(id: "ep-13", ordinal: 13)
+
+        var anime = makeAnime(id: 9001, episodes: [ep10])
+        anime.name = AnimeName(main: "Ван-Пис", english: "One Piece")
+        anime.dubs = [
+            DubTrack(id: "aniliberty-default", title: "AniLibria", source: "AniLiberty", episodes: [ep10]),
+            DubTrack(id: "kodik-739", title: "Animedia", source: "Kodik", episodes: [ep10])
+        ]
+        let preferred: [Int: String] = [9001: "kodik-739"]
+
+        // 1. Initial seed emits 0 notifications and records baseline 10
+        let seedSub = Subscription(anime: anime)
+        let seedResult = EpisodeNotificationPlanner.detectNewEpisodes(
+            subscriptions: [seedSub],
+            preferredDubByAnime: preferred,
+            previousMaxByAnime: [:]
+        )
+        XCTAssertTrue(seedResult.notifications.isEmpty, "Initial seed must not spam notifications")
+        XCTAssertEqual(seedResult.updatedMaxByAnime["9001"], 10)
+
+        // 2. Single new episode (11 with Russian name) emits 1 notification including dub name
+        anime.dubs?[1].episodes.append(ep11)
+        let oneNewSub = Subscription(anime: anime)
+        let oneNewResult = EpisodeNotificationPlanner.detectNewEpisodes(
+            subscriptions: [oneNewSub],
+            preferredDubByAnime: preferred,
+            previousMaxByAnime: seedResult.updatedMaxByAnime
+        )
+        XCTAssertEqual(oneNewResult.notifications.count, 1)
+        XCTAssertEqual(oneNewResult.notifications[0].identifier, "anishelf.new.9001.11.0")
+        XCTAssertEqual(oneNewResult.notifications[0].title, "Новая серия: Ван-Пис")
+        XCTAssertEqual(oneNewResult.notifications[0].body, "Серия 11 «Пробуждение» уже доступна · Animedia")
+        XCTAssertEqual(oneNewResult.updatedMaxByAnime["9001"], 11)
+
+        // 3. Repeated check with same episodes emits 0 duplicates
+        let repeatResult = EpisodeNotificationPlanner.detectNewEpisodes(
+            subscriptions: [oneNewSub],
+            preferredDubByAnime: preferred,
+            previousMaxByAnime: oneNewResult.updatedMaxByAnime
+        )
+        XCTAssertTrue(repeatResult.notifications.isEmpty)
+
+        // 4. Multiple new episodes (12, 13) emits summary notification
+        anime.dubs?[1].episodes.append(contentsOf: [ep12, ep13])
+        let multiNewSub = Subscription(anime: anime)
+        let multiResult = EpisodeNotificationPlanner.detectNewEpisodes(
+            subscriptions: [multiNewSub],
+            preferredDubByAnime: preferred,
+            previousMaxByAnime: repeatResult.updatedMaxByAnime
+        )
+        XCTAssertEqual(multiResult.notifications.count, 1)
+        XCTAssertEqual(multiResult.notifications[0].identifier, "anishelf.new.9001.13.0")
+        XCTAssertEqual(multiResult.notifications[0].body, "Вышло 2 новых серий (до 13-й) · Animedia")
+        XCTAssertEqual(multiResult.updatedMaxByAnime["9001"], 13)
+    }
+
+    func testEpisodeNotificationPlannerSchedulesFutureAiringAlertsAndSkipsPast() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var a1 = makeAnime(id: 101, episodes: [])
+        a1.name = AnimeName(main: "Тайтл A", english: nil)
+        var a2 = makeAnime(id: 102, episodes: [])
+        a2.name = AnimeName(main: "Тайтл B", english: nil)
+        var a3 = makeAnime(id: 103, episodes: [])
+        a3.name = AnimeName(main: "Тайтл C", english: nil)
+
+        let subs = [
+            Subscription(anime: a1),
+            Subscription(anime: a2),
+            Subscription(anime: a3)
+        ]
+        let airingByAnime: [Int: NextAiringInfo] = [
+            101: NextAiringInfo(episode: 12, airingAt: now.timeIntervalSince1970 + 7200), // later future
+            102: NextAiringInfo(episode: 5, airingAt: now.timeIntervalSince1970 - 600),   // past -> skip
+            103: NextAiringInfo(episode: 24, airingAt: now.timeIntervalSince1970 + 1800)  // earlier future
+        ]
+
+        let alerts = EpisodeNotificationPlanner.plannedAiringAlerts(
+            subscriptions: subs,
+            airingByAnime: airingByAnime,
+            now: now
+        )
+        XCTAssertEqual(alerts.count, 2)
+        // Sorted chronologically: 103 (+1800s) before 101 (+7200s)
+        XCTAssertEqual(alerts[0].identifier, "anishelf.airing.103.24")
+        XCTAssertEqual(alerts[0].title, "Выходит новая серия: Тайтл C")
+        XCTAssertEqual(alerts[0].body, "Серия 24 выходит по расписанию")
+        XCTAssertEqual(alerts[1].identifier, "anishelf.airing.101.12")
+        XCTAssertEqual(alerts[1].title, "Выходит новая серия: Тайтл A")
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

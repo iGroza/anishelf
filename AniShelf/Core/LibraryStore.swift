@@ -310,6 +310,37 @@ final class LibraryStore: ObservableObject {
         save()
         fillDownloadWindow()
         DownloadManager.shared.runAutoCleanup()
+
+        // Layer 1: Instant new-episode notifications (also seeds baseline cleanly on first run).
+        await EpisodeNotificationService.shared.processSubscriptionRefresh(
+            subscriptions: subscriptions,
+            preferredDubByAnime: preferredDubByAnime,
+            notifyNewEpisodes: preferences.notifyNewEpisodes
+        )
+
+        // Layer 2: Refresh ongoing airing schedule and reschedule upcoming alerts.
+        await rescheduleAiringNotifications(forceRefreshSchedule: true)
+    }
+
+    func rescheduleAiringNotifications(forceRefreshSchedule: Bool = false) async {
+        let ongoingMalIDs = subscriptions
+            .filter { $0.anime.isOngoing == true }
+            .compactMap { $0.anime.effectiveMalID }
+        let airingByMalID = await AiringScheduleService.shared.fetchNextAiring(
+            malIDs: ongoingMalIDs,
+            forceRefresh: forceRefreshSchedule
+        )
+        var airingByAnimeID: [Int: NextAiringInfo] = [:]
+        for sub in subscriptions {
+            if let malID = sub.anime.effectiveMalID, let info = airingByMalID[malID] {
+                airingByAnimeID[sub.id] = info
+            }
+        }
+        await EpisodeNotificationService.shared.rescheduleAiringAlerts(
+            subscriptions: subscriptions,
+            airingByAnime: airingByAnimeID,
+            enabled: preferences.notifyNewEpisodes && preferences.notifyAiringSchedule
+        )
     }
 
     private func scheduleFillDownloadWindow() {

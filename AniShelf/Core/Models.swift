@@ -470,13 +470,15 @@ struct Episode: Codable, Identifiable, Hashable {
         return duration
     }
 
-    var title: String {
-        let number: String
+    static func formatOrdinal(_ ordinal: Double) -> String {
         if ordinal.isFinite && ordinal >= 0 && ordinal < 100_000 {
-            number = ordinal.formatted(.number.precision(.fractionLength(0...1)))
-        } else {
-            number = "?"
+            return ordinal.formatted(.number.precision(.fractionLength(0...1)))
         }
+        return "?"
+    }
+
+    var title: String {
+        let number = Self.formatOrdinal(ordinal)
         if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "Серия \(number) · \(name)"
         }
@@ -666,6 +668,8 @@ struct Preferences: Codable, Equatable {
     var autoSkipIntro: Bool = true
     var autoSkipOutro: Bool = true
     var autoCleanupWatched: Bool = false
+    var notifyNewEpisodes: Bool = true
+    var notifyAiringSchedule: Bool = true
 
     init(
         quality: VideoQuality = .p720,
@@ -674,7 +678,9 @@ struct Preferences: Codable, Equatable {
         autoPlayNext: Bool = true,
         autoSkipIntro: Bool = true,
         autoSkipOutro: Bool = true,
-        autoCleanupWatched: Bool = false
+        autoCleanupWatched: Bool = false,
+        notifyNewEpisodes: Bool = true,
+        notifyAiringSchedule: Bool = true
     ) {
         self.quality = quality
         self.allowsCellular = allowsCellular
@@ -683,10 +689,13 @@ struct Preferences: Codable, Equatable {
         self.autoSkipIntro = autoSkipIntro
         self.autoSkipOutro = autoSkipOutro
         self.autoCleanupWatched = autoCleanupWatched
+        self.notifyNewEpisodes = notifyNewEpisodes
+        self.notifyAiringSchedule = notifyAiringSchedule
     }
 
     enum CodingKeys: String, CodingKey {
         case quality, allowsCellular, lookAhead, autoPlayNext, autoSkipIntro, autoSkipOutro, autoCleanupWatched
+        case notifyNewEpisodes, notifyAiringSchedule
     }
 
     init(from decoder: Decoder) throws {
@@ -699,6 +708,8 @@ struct Preferences: Codable, Equatable {
         autoSkipIntro = (try? c.decode(Bool.self, forKey: .autoSkipIntro)) ?? true
         autoSkipOutro = (try? c.decode(Bool.self, forKey: .autoSkipOutro)) ?? true
         autoCleanupWatched = (try? c.decode(Bool.self, forKey: .autoCleanupWatched)) ?? false
+        notifyNewEpisodes = (try? c.decodeIfPresent(Bool.self, forKey: .notifyNewEpisodes)) ?? true
+        notifyAiringSchedule = (try? c.decodeIfPresent(Bool.self, forKey: .notifyAiringSchedule)) ?? true
     }
 }
 
