@@ -558,11 +558,30 @@ final class DownloadManager: NSObject, ObservableObject {
         for url: URL,
         sandboxRoot: String? = nil
     ) -> String? {
-        guard url.isFileURL else { return nil }
+        if let scheme = url.scheme, scheme != "file" {
+            return nil
+        }
         guard !url.pathComponents.contains("..") else { return nil }
+
         let rootURL = URL(fileURLWithPath: sandboxRoot ?? sandboxRootPath, isDirectory: true)
         let normalizedRoot = canonicalPath(for: rootURL)
-        let path = canonicalPath(for: url)
+
+        let resolvedURL: URL
+        if url.isFileURL && url.path.hasPrefix("/") {
+            resolvedURL = url
+        } else {
+            // Apple's AVAssetDownloadDelegate passes a relative URL (scheme == nil, isFileURL == false)
+            // whose `relativePath` is relative to NSHomeDirectory() (per Apple's HLSCatalog sample).
+            var rel = url.relativePath
+            while rel.hasPrefix("/") { rel.removeFirst() }
+            guard !rel.isEmpty else { return nil }
+            if rel.hasPrefix("com.apple.UserManagedAssets") || rel.hasPrefix("Caches/") {
+                rel = "Library/" + rel
+            }
+            resolvedURL = rootURL.appendingPathComponent(rel)
+        }
+
+        let path = canonicalPath(for: resolvedURL)
         guard path.hasPrefix(normalizedRoot + "/") else { return nil }
         let relative = String(path.dropFirst(normalizedRoot.count + 1))
         guard !relative.isEmpty else { return nil }
@@ -627,12 +646,15 @@ final class DownloadManager: NSObject, ObservableObject {
             return
         }
         guard let relative = Self.relativeAssetPath(for: location) else {
+            let scheme = location.scheme ?? "nil"
             let tail = location.pathComponents.suffix(2).joined(separator: "/")
-            fail(index: index, message: "Система вернула неподдерживаемый путь видео (\(tail)).")
+            fail(index: index, message: "Система вернула неподдерживаемый путь видео (\(scheme):\(tail)).")
             task.cancel()
             return
         }
-        excludeFromBackup(location)
+        if let resolved = assetURL(relativePath: relative) {
+            excludeFromBackup(resolved)
+        }
         records[index].pendingPath = relative
         _ = persist()
     }

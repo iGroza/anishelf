@@ -506,6 +506,31 @@ final class AniShelfTests: XCTestCase {
         )
         XCTAssertEqual(resolvedLegacy?.path, "\(privateSandbox)/Library/com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg")
         XCTAssertNil(DownloadManager.resolveAssetURL(relativePath: "../escape.movpkg", sandboxRoot: privateSandbox))
+
+        // BRAIN-NOTE-22: Real iOS AVAssetDownloadDelegate passes a RELATIVE URL (scheme == nil, isFileURL == false)
+        let iosRelativeURL = URL(string: "Library/com.apple.UserManagedAssets.Lz2Nk0/%D0%92%D0%B0%D0%BD-%D0%9F%D0%B8%D1%81%20%E2%80%94%20%D0%A1%D0%B5%D1%80%D0%B8%D1%8F%20296_3201DEBBB0B9B819.movpkg")!
+        XCTAssertNil(iosRelativeURL.scheme)
+        XCTAssertFalse(iosRelativeURL.isFileURL)
+        let extractedRelative = DownloadManager.relativeAssetPath(for: iosRelativeURL, sandboxRoot: privateSandbox)
+        XCTAssertNotNil(extractedRelative, "Real iOS relative URL from AVAssetDownloadDelegate must be accepted")
+        XCTAssertTrue(extractedRelative?.hasPrefix("Library/com.apple.UserManagedAssets.Lz2Nk0/") == true)
+
+        if let extractedRelative {
+            let resolvedFromRelative = DownloadManager.resolveAssetURL(relativePath: extractedRelative, sandboxRoot: privateSandbox)
+            XCTAssertNotNil(resolvedFromRelative)
+            XCTAssertTrue(resolvedFromRelative?.path.hasPrefix("\(privateSandbox)/Library/com.apple.UserManagedAssets.Lz2Nk0/") == true)
+        }
+
+        // Also accept relative URL omitting "Library/" prefix (e.g. com.apple.UserManagedAssets.../ep.movpkg)
+        let bareRelativeURL = URL(string: "com.apple.UserManagedAssets.Lz2Nk0/ep296.movpkg")!
+        XCTAssertEqual(
+            DownloadManager.relativeAssetPath(for: bareRelativeURL, sandboxRoot: privateSandbox),
+            "Library/com.apple.UserManagedAssets.Lz2Nk0/ep296.movpkg"
+        )
+
+        // Still reject http:// and ../ traversal on relative URLs
+        XCTAssertNil(DownloadManager.relativeAssetPath(for: URL(string: "http://evil.com/video.movpkg")!, sandboxRoot: privateSandbox))
+        XCTAssertNil(DownloadManager.relativeAssetPath(for: URL(string: "../outside/video.movpkg")!, sandboxRoot: privateSandbox))
     }
 
     func testEpisodePickerRangesForLongAndMediumSeries() {
