@@ -91,7 +91,8 @@ final class PlaybackController: NSObject, ObservableObject {
     private var activeSeekToken: UUID?
     private var feedbackTask: Task<Void, Never>?
     private var autoHideControlsTask: Task<Void, Never>?
-    private var reverseScrubTask: Task<Void, Never>?
+    private var longPressStepTask: Task<Void, Never>?
+    private(set) var longPressApplyCount: Int = 0
     private var singleTapTask: Task<Void, Never>?
     private var multiTapResetTask: Task<Void, Never>?
     private var stallWatchdogTask: Task<Void, Never>?
@@ -417,8 +418,11 @@ final class PlaybackController: NSObject, ObservableObject {
         refreshVideoRendering()
         if player.currentItem?.status == .failed || isStalled {
             attemptAutomaticRecovery(reason: "Поток прервался в фоне")
-        } else if isPlaying && player.timeControlStatus == .paused {
+        } else if !bufferingMachine.isUserPaused && isPlaying && player.timeControlStatus == .paused {
+            player.defaultRate = rate
             player.playImmediately(atRate: rate)
+        } else {
+            enforcePlaybackRateIfNeeded()
         }
     }
 
@@ -534,6 +538,7 @@ final class PlaybackController: NSObject, ObservableObject {
                 guard let self, token == self.generation else { return }
                 if item.status == .readyToPlay {
                     self.isItemReady = true
+                    self.enforcePlaybackRateIfNeeded()
                     let secs = item.duration.seconds
                     if secs.isFinite, secs > 0 {
                         self.duration = secs
@@ -556,6 +561,7 @@ final class PlaybackController: NSObject, ObservableObject {
                 if self.bufferingMachine.onLikelyToKeepUp(playerRate: self.player.rate) == .resumeImmediately {
                     self.isStalled = false
                     self.stallWatchdogTask?.cancel()
+                    self.player.defaultRate = self.rate
                     self.player.playImmediately(atRate: self.rate)
                 }
             }
@@ -573,6 +579,7 @@ final class PlaybackController: NSObject, ObservableObject {
                     self.isStalled = false
                     self.stallWatchdogTask?.cancel()
                     self.recoveryGuard.markPlaybackHealthy()
+                    self.enforcePlaybackRateIfNeeded()
                     self.scheduleControlsAutoHide()
                 } else if player.timeControlStatus == .waitingToPlayAtSpecifiedRate && !self.bufferingMachine.isUserPaused {
                     self.isStalled = true
@@ -669,6 +676,7 @@ final class PlaybackController: NSObject, ObservableObject {
                     let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
                     if options.contains(.shouldResume) && self.wasPlayingBeforeInterruption {
                         try? AVAudioSession.sharedInstance().setActive(true)
+                        self.player.defaultRate = self.rate
                         self.player.playImmediately(atRate: self.rate)
                     }
                 @unknown default:
@@ -710,10 +718,12 @@ final class PlaybackController: NSObject, ObservableObject {
                         self.player.seek(to: current, toleranceBefore: .zero, toleranceAfter: .positiveInfinity) { [weak self] _ in
                             Task { @MainActor in
                                 guard let self, token == self.generation, !self.bufferingMachine.isUserPaused else { return }
+                                self.player.defaultRate = self.rate
                                 self.player.playImmediately(atRate: self.rate)
                             }
                         }
                     } else {
+                        self.player.defaultRate = self.rate
                         self.player.playImmediately(atRate: self.rate)
                     }
                 case .reloadItem(_, let backoff):
@@ -927,7 +937,9 @@ final class PlaybackController: NSObject, ObservableObject {
 
     func beginLongPressScrub(normalizedX: CGFloat) {
         let direction: PlayerSeekSide = normalizedX >= 0.5 ? .right : .left
-        wasPlayingBeforeLongPress = player.timeControlStatus == .playing
+        wasPlayingBeforeLongPress = !bufferingMachine.isUserPaused && (
+            player.timeControlStatus == .playing || player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        )
         ShelfHaptics.impact(.medium)
         updateLongPressScrub(direction: direction, horizontalDelta: 0)
     }
@@ -939,32 +951,44 @@ final class PlaybackController: NSObject, ObservableObject {
 
     private func updateLongPressScrub(direction: PlayerSeekSide, horizontalDelta dx: CGFloat) {
         let speed = LongPressSpeedEngine.speed(forHorizontalDelta: dx)
-        let previousSpeed = longPressScrub?.speed
-        if previousSpeed != nil && previousSpeed != speed {
+        if let previous = longPressScrub, previous.direction == direction, previous.speed == speed {
+            // Avoid spamming playImmediately / cancelling timed scrub on every unchanged drag frame.
+            return
+        }
+        if longPressScrub != nil && longPressScrub?.speed != speed {
             ShelfHaptics.impact(.light)
         }
         withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
             longPressScrub = LongPressScrubState(direction: direction, speed: speed)
         }
 
-        reverseScrubTask?.cancel()
-        reverseScrubTask = nil
+        longPressApplyCount += 1
+        longPressStepTask?.cancel()
+        longPressStepTask = nil
 
-        if direction == .right {
-            player.playImmediately(atRate: speed)
-        } else {
-            if player.currentItem?.canPlayReverse == true {
-                player.rate = -speed
+        let mode = LongPressSpeedEngine.scrubMode(
+            isForward: direction == .right,
+            speed: speed,
+            canPlayFastForward: player.currentItem?.canPlayFastForward == true,
+            canPlayReverse: player.currentItem?.canPlayReverse == true
+        )
+        switch mode {
+        case .nativeRate(let targetRate):
+            if targetRate > 0 {
+                player.defaultRate = targetRate
+                player.playImmediately(atRate: targetRate)
             } else {
-                // HLS streams rarely support negative playback rates; use smooth timed seek scrubbing.
-                player.pause()
-                reverseScrubTask = Task { [weak self] in
-                    while !Task.isCancelled {
-                        guard let self else { return }
-                        let tickSeconds = Double(speed) * 0.24
-                        self.seekRelativeSilently(by: -tickSeconds)
-                        try? await Task.sleep(for: .milliseconds(120))
-                    }
+                player.rate = targetRate
+            }
+        case .timedStep(let tickSeconds):
+            // HLS streams rarely support negative rates or >2.0x native forward audio;
+            // use smooth timed seek stepping instead of choking AVPlayer.
+            player.pause()
+            longPressStepTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    guard let self else { return }
+                    self.seekRelativeSilently(by: tickSeconds)
+                    try? await Task.sleep(for: .milliseconds(120))
                 }
             }
         }
@@ -972,18 +996,18 @@ final class PlaybackController: NSObject, ObservableObject {
 
     func stopLongPressScrub() {
         guard longPressScrub != nil else { return }
-        reverseScrubTask?.cancel()
-        reverseScrubTask = nil
+        longPressStepTask?.cancel()
+        longPressStepTask = nil
         withAnimation(.easeOut(duration: 0.18)) {
             longPressScrub = nil
         }
+        player.defaultRate = rate
         if wasPlayingBeforeLongPress {
-            player.defaultRate = rate
             player.playImmediately(atRate: rate)
         } else {
-            player.defaultRate = rate
             player.pause()
         }
+        updateNowPlayingInfo()
     }
 
     func setAspectFill(_ fill: Bool) {
@@ -1057,13 +1081,26 @@ final class PlaybackController: NSObject, ObservableObject {
     }
 
     func setPlaybackRate(_ newRate: Float) {
-        let clamped = min(max(newRate, 0.25), 4.0)
+        let clamped = LongPressSpeedEngine.clampMenuRate(newRate)
         rate = clamped
         player.defaultRate = clamped
-        if !bufferingMachine.isUserPaused {
-            player.rate = clamped
+        if !bufferingMachine.isUserPaused && longPressScrub == nil {
+            if player.timeControlStatus == .playing {
+                player.playImmediately(atRate: clamped)
+            } else {
+                player.rate = clamped
+            }
         }
         updateNowPlayingInfo()
+        showFeedback("\(clamped.formatted())×")
+    }
+
+    func enforcePlaybackRateIfNeeded() {
+        guard longPressScrub == nil else { return }
+        player.defaultRate = rate
+        if !bufferingMachine.isUserPaused && player.timeControlStatus == .playing && abs(player.rate - rate) > 0.01 {
+            player.rate = rate
+        }
     }
 
     func playNext() {
@@ -1128,6 +1165,7 @@ final class PlaybackController: NSObject, ObservableObject {
                 if finished {
                     self.previousObservedTime = seconds
                 }
+                self.enforcePlaybackRateIfNeeded()
                 self.updateNowPlayingElapsed()
                 completion?(finished)
             }
@@ -1365,6 +1403,7 @@ extension PlaybackController: AVPictureInPictureControllerDelegate {
         Task { @MainActor in
             self.isPiPActive = false
             self.refreshVideoRendering()
+            self.enforcePlaybackRateIfNeeded()
         }
     }
 
@@ -1377,6 +1416,7 @@ extension PlaybackController: AVPictureInPictureControllerDelegate {
             self.controlsVisible = true
             self.onPiPRestoreUI?()
             self.refreshVideoRendering()
+            self.enforcePlaybackRateIfNeeded()
             completionHandler(true)
         }
     }
@@ -1557,7 +1597,7 @@ struct PlayerView: View {
     @State private var showBookmarkNoteAlert = false
     @State private var bookmarkNoteDraft = ""
 
-    private let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+    private let rates: [Float] = LongPressSpeedEngine.menuRates
 
     init(
         playback: PlaybackController,

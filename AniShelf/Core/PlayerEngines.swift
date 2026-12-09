@@ -134,15 +134,50 @@ enum MultiTapSeekEngine {
     }
 }
 
+enum LongPressScrubMode: Equatable {
+    case nativeRate(Float)
+    case timedStep(secondsPerTick: Double)
+}
+
 enum LongPressSpeedEngine {
     static let steps: [Float] = [1.25, 1.5, 2.0, 2.5, 3.0, 4.0]
     static let defaultStepIndex = 2 // 2.0×
+    static let menuRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+    static let maxNativeHLSRate: Float = 2.0
+    static let stepTickIntervalSeconds: Double = 0.12
+
+    static func clampMenuRate(_ rate: Float) -> Float {
+        min(max(rate, 0.5), maxNativeHLSRate)
+    }
 
     static func speed(forHorizontalDelta dx: CGFloat, pixelsPerStep: CGFloat = 45) -> Float {
         guard dx.isFinite, pixelsPerStep > 0 else { return steps[defaultStepIndex] }
         let offset = Int((dx / pixelsPerStep).rounded())
         let index = min(max(defaultStepIndex + offset, 0), steps.count - 1)
         return steps[index]
+    }
+
+    /// Chooses whether long-press scrub should use native AVPlayer rate or smooth timed stepping.
+    /// On iOS/macOS HLS streams, native audio playback is reliable up to 2.0×; faster forward rates
+    /// (> 2.0×) require `canPlayFastForward` and otherwise fall back to smooth timed seeking.
+    static func scrubMode(
+        isForward: Bool,
+        speed: Float,
+        canPlayFastForward: Bool,
+        canPlayReverse: Bool
+    ) -> LongPressScrubMode {
+        let clampedSpeed = max(0.5, speed)
+        if isForward {
+            if clampedSpeed <= maxNativeHLSRate || canPlayFastForward {
+                return .nativeRate(clampedSpeed)
+            }
+            return .timedStep(secondsPerTick: Double(clampedSpeed) * 0.24)
+        } else {
+            if canPlayReverse {
+                return .nativeRate(-clampedSpeed)
+            }
+            return .timedStep(secondsPerTick: -Double(clampedSpeed) * 0.24)
+        }
     }
 }
 

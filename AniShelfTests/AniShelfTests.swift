@@ -1907,6 +1907,79 @@ final class AniShelfTests: XCTestCase {
         controller.stop(force: true)
     }
 
+    func testLongPressScrubModePolicyForHLSAndNativeRates() {
+        // Menu rate clamping keeps HLS-safe [0.5, 2.0] range
+        XCTAssertEqual(LongPressSpeedEngine.clampMenuRate(0.25), 0.5)
+        XCTAssertEqual(LongPressSpeedEngine.clampMenuRate(1.5), 1.5)
+        XCTAssertEqual(LongPressSpeedEngine.clampMenuRate(2.0), 2.0)
+        XCTAssertEqual(LongPressSpeedEngine.clampMenuRate(3.0), 2.0)
+
+        // Forward <= 2.0x always uses native rate
+        XCTAssertEqual(
+            LongPressSpeedEngine.scrubMode(isForward: true, speed: 2.0, canPlayFastForward: false, canPlayReverse: false),
+            .nativeRate(2.0)
+        )
+        // Forward > 2.0x falls back to timed stepping when HLS item does not support fast forward
+        XCTAssertEqual(
+            LongPressSpeedEngine.scrubMode(isForward: true, speed: 3.0, canPlayFastForward: false, canPlayReverse: false),
+            .timedStep(secondsPerTick: 0.72)
+        )
+        // Forward > 2.0x uses native rate when item reports canPlayFastForward
+        XCTAssertEqual(
+            LongPressSpeedEngine.scrubMode(isForward: true, speed: 3.0, canPlayFastForward: true, canPlayReverse: false),
+            .nativeRate(3.0)
+        )
+        // Reverse falls back to negative timed stepping when canPlayReverse is false
+        XCTAssertEqual(
+            LongPressSpeedEngine.scrubMode(isForward: false, speed: 2.0, canPlayFastForward: false, canPlayReverse: false),
+            .timedStep(secondsPerTick: -0.48)
+        )
+        XCTAssertEqual(
+            LongPressSpeedEngine.scrubMode(isForward: false, speed: 2.0, canPlayFastForward: false, canPlayReverse: true),
+            .nativeRate(-2.0)
+        )
+    }
+
+    @MainActor
+    func testLongPressScrubDeduplicatesUnchangedDragFramesAndRestoresRate() {
+        let ep1 = makeEpisode(id: "scrub-ep-1", ordinal: 1, duration: 1440)
+        let anime = makeAnime(id: 9301, episodes: [ep1])
+        let controller = PlaybackController(selection: PlaybackSelection(anime: anime, episode: ep1))
+
+        controller.setPlaybackRate(1.5)
+        XCTAssertEqual(controller.seekFeedback, "\(Float(1.5).formatted())×")
+        XCTAssertEqual(controller.player.defaultRate, 1.5)
+
+        // Begin forward long-press at default 2.0x
+        controller.beginLongPressScrub(normalizedX: 0.8)
+        XCTAssertEqual(controller.longPressScrub?.speed, 2.0)
+        XCTAssertEqual(controller.longPressApplyCount, 1)
+
+        // Simulate 10 drag frames within the same speed bucket (dx in -15...+15) -> MUST NOT re-apply or spam
+        for dx in stride(from: -12 as CGFloat, through: 12 as CGFloat, by: 3) {
+            controller.updateLongPressScrub(horizontalDelta: dx)
+        }
+        XCTAssertEqual(controller.longPressApplyCount, 1, "Unchanged (direction, speed) drag frames must not re-apply playback rate")
+
+        // Drag to 2.5x step (dx = +45) -> applies exactly once
+        controller.updateLongPressScrub(horizontalDelta: 45)
+        XCTAssertEqual(controller.longPressScrub?.speed, 2.5)
+        XCTAssertEqual(controller.longPressApplyCount, 2)
+
+        // Release long-press -> restores user's 1.5x defaultRate
+        controller.stopLongPressScrub()
+        XCTAssertNil(controller.longPressScrub)
+        XCTAssertEqual(controller.rate, 1.5)
+        XCTAssertEqual(controller.player.defaultRate, 1.5)
+
+        // Simulate external reset of defaultRate (e.g. seek/PiP) -> enforcePlaybackRateIfNeeded restores it
+        controller.player.defaultRate = 1.0
+        controller.enforcePlaybackRateIfNeeded()
+        XCTAssertEqual(controller.player.defaultRate, 1.5)
+
+        controller.stop(force: true)
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")
