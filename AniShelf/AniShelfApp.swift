@@ -32,6 +32,7 @@ struct AniShelfApp: App {
                 .onChange(of: phase) { _, newPhase in
                     guard !Self.isTesting else { return }
                     if newPhase == .active {
+                        PlaybackSession.shared.controller?.handleForegroundReturn()
                         Task {
                             await DownloadManager.shared.reconcile()
                             await LibraryStore.shared.refreshSubscriptions()

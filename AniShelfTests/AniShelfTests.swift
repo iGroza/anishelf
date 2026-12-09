@@ -1175,6 +1175,63 @@ final class AniShelfTests: XCTestCase {
         }
     }
 
+    // MARK: - BRAIN-NOTE-20: Strip Dubs/Episodes Bloat, Batch Enqueue & Non-Discretionary Session
+
+    @MainActor
+    func testDownloadManagerStripsDubsAndEpisodesOnEnqueueBatchAndLegacySanitize() {
+        let ep1 = makeEpisode(id: "strip-ep-1-\(UUID().uuidString)", ordinal: 1)
+        let ep2 = makeEpisode(id: "strip-ep-2-\(UUID().uuidString)", ordinal: 2)
+        var bloatedAnime = makeAnime(id: 5080, episodes: [ep1, ep2])
+        bloatedAnime.description = String(repeating: "Heavy description ", count: 200)
+        bloatedAnime.dubs = [
+            DubTrack(id: "aniliberty-default", title: "AniLibria", source: "AniLiberty", episodes: [ep1, ep2]),
+            DubTrack(id: "kodik-739", title: "Animedia", source: "Kodik", episodes: [ep1, ep2])
+        ]
+
+        // 1. enqueueBatch strips episodes, dubs, and description
+        let manager = DownloadManager.shared
+        manager.enqueueBatch(anime: bloatedAnime, episodes: [ep1, ep2], automatic: false)
+        let r1 = manager.records.first(where: { $0.id == ep1.id })
+        let r2 = manager.records.first(where: { $0.id == ep2.id })
+        XCTAssertNotNil(r1)
+        XCTAssertNotNil(r2)
+        XCTAssertNil(r1?.anime.episodes, "DownloadRecord.anime.episodes must be stripped")
+        XCTAssertNil(r1?.anime.dubs, "DownloadRecord.anime.dubs must be stripped to prevent 20MB downloads.json bloat")
+        XCTAssertNil(r1?.anime.description)
+        XCTAssertNil(r2?.anime.dubs)
+
+        // Clean up
+        if let r1 { manager.remove(r1) }
+        if let r2 { manager.remove(r2) }
+
+        // 2. Legacy downloads.json migration strips dubs & episodes in place
+        var legacyRecords = [
+            DownloadRecord(
+                id: "legacy-1",
+                anime: bloatedAnime,
+                episode: ep1,
+                status: .queued,
+                progress: 0,
+                automatic: true,
+                quality: .p720
+            )
+        ]
+        XCTAssertNotNil(legacyRecords[0].anime.dubs)
+        let changed = DownloadManager.sanitizeRecords(&legacyRecords)
+        XCTAssertTrue(changed)
+        XCTAssertNil(legacyRecords[0].anime.episodes)
+        XCTAssertNil(legacyRecords[0].anime.dubs)
+        XCTAssertNil(legacyRecords[0].anime.description)
+        XCTAssertFalse(DownloadManager.sanitizeRecords(&legacyRecords), "Second sanitize pass should be a no-op")
+    }
+
+    func testDownloadManagerSessionConfigurationIsNonDiscretionary() {
+        let manualConfig = DownloadManager.sessionConfiguration(automatic: false, bundleIdentifier: "com.example.AniShelf")
+        let autoConfig = DownloadManager.sessionConfiguration(automatic: true, bundleIdentifier: "com.example.AniShelf")
+        XCTAssertFalse(manualConfig.isDiscretionary)
+        XCTAssertFalse(autoConfig.isDiscretionary, "Automatic look-ahead downloads must be non-discretionary so iOS starts them immediately")
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

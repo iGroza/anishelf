@@ -65,6 +65,7 @@ struct RootView: View {
                 iOSRoot
                 #endif
             }
+            .background(ShelfStyle.background.ignoresSafeArea())
             .safeAreaInset(edge: .bottom) {
                 if shouldShowFallbackMiniPlayer, let active = playbackSession.controller {
                     ActiveMiniPlayerBar(
@@ -79,14 +80,21 @@ struct RootView: View {
                 }
             }
 
-            if playbackSession.presentation == .expanded, let active = playbackSession.controller {
+            // Keep ONE persistent PlayerView (and its AVPlayerLayer-backed UIView) mounted for the
+            // entire playback session so minimizing, PiP, and backgrounding never detach the layer
+            // or cause a black screen on restore.
+            if playbackSession.presentation != .hidden, let active = playbackSession.controller {
+                let isExpanded = playbackSession.presentation == .expanded
                 PlayerView(
                     playback: active,
+                    isExpanded: isExpanded,
                     onMinimize: { playbackSession.minimize() },
                     onClose: { playbackSession.close() }
                 )
-                .zIndex(100)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .id(ObjectIdentifier(active))
+                .zIndex(isExpanded ? 100 : -1)
+                .allowsHitTesting(isExpanded)
+                .accessibilityHidden(!isExpanded)
             }
         }
         .tint(ShelfStyle.accent)
@@ -299,15 +307,16 @@ private struct ActiveMiniPlayerBar: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            // Keep the shared AVPlayerLayer mounted even while minimized so PiP stays alive.
-            ZStack {
-                if playback.isPiPActive {
-                    PosterView(url: playback.anime.posterURL)
-                    MiniPlayerVideoPreview(controller: playback)
-                        .frame(width: 1, height: 1)
-                        .opacity(0.01)
-                } else {
-                    MiniPlayerVideoPreview(controller: playback)
+            // Poster thumbnail with live status indicator; video layer stays mounted in persistent PlayerView.
+            ZStack(alignment: .bottomTrailing) {
+                PosterView(url: playback.anime.posterURL)
+                if playback.isPiPActive || playback.isPlaying {
+                    Image(systemName: playback.isPiPActive ? "pip.fill" : "waveform")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(3)
+                        .background(Color.black.opacity(0.65), in: Circle())
+                        .padding(2)
                 }
             }
             .frame(width: 56, height: 34)

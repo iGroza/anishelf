@@ -27,7 +27,10 @@ struct MultiTapBubbleState: Equatable {
 final class PlaybackController: NSObject, ObservableObject {
     @Published var anime: Anime
     let player = AVPlayer()
-    let sharedPlayerLayer = AVPlayerLayer()
+    weak var boundPlayerLayer: AVPlayerLayer?
+    #if os(iOS)
+    weak var boundHostView: UIView?
+    #endif
 
     var onPiPDidStart: (() -> Void)?
     var onPiPRestoreUI: (() -> Void)?
@@ -121,10 +124,7 @@ final class PlaybackController: NSObject, ObservableObject {
         super.init()
         player.allowsExternalPlayback = true
         player.automaticallyWaitsToMinimizeStalling = true
-        sharedPlayerLayer.player = player
-        sharedPlayerLayer.videoGravity = .resizeAspect
         isPiPSupported = AVPictureInPictureController.isPictureInPictureSupported()
-        attachPictureInPicture(to: sharedPlayerLayer)
     }
 
     var playableEpisodes: [Episode] {
@@ -160,7 +160,40 @@ final class PlaybackController: NSObject, ObservableObject {
         return trigger
     }
 
-    // MARK: - Picture in Picture
+    // MARK: - Picture in Picture & Persistent Layer Binding
+
+    #if os(iOS)
+    func bind(playerLayer: AVPlayerLayer, hostView: UIView) {
+        if playerLayer.player !== player {
+            playerLayer.player = player
+        }
+        boundPlayerLayer = playerLayer
+        boundHostView = hostView
+        attachPictureInPicture(to: playerLayer)
+    }
+    #else
+    func bind(playerLayer: AVPlayerLayer) {
+        if playerLayer.player !== player {
+            playerLayer.player = player
+        }
+        boundPlayerLayer = playerLayer
+        attachPictureInPicture(to: playerLayer)
+    }
+    #endif
+
+    func refreshVideoRendering() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        #endif
+        if let layer = boundPlayerLayer, layer.player !== player {
+            layer.player = player
+        }
+        #if os(iOS)
+        boundHostView?.setNeedsLayout()
+        boundHostView?.layoutIfNeeded()
+        #endif
+    }
 
     func attachPictureInPicture(to playerLayer: AVPlayerLayer) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
@@ -348,10 +381,7 @@ final class PlaybackController: NSObject, ObservableObject {
     }
 
     func handleForegroundReturn() {
-        #if os(iOS)
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
-        #endif
+        refreshVideoRendering()
         if player.currentItem?.status == .failed || isStalled {
             attemptAutomaticRecovery(reason: "Поток прервался в фоне")
         } else if isPlaying && player.timeControlStatus == .paused {
@@ -1233,7 +1263,10 @@ extension PlaybackController: AVPictureInPictureControllerDelegate {
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor in self.isPiPActive = false }
+        Task { @MainActor in
+            self.isPiPActive = false
+            self.refreshVideoRendering()
+        }
     }
 
     nonisolated func pictureInPictureController(
@@ -1244,6 +1277,7 @@ extension PlaybackController: AVPictureInPictureControllerDelegate {
             self.isPiPActive = false
             self.controlsVisible = true
             self.onPiPRestoreUI?()
+            self.refreshVideoRendering()
             completionHandler(true)
         }
     }
@@ -1252,25 +1286,13 @@ extension PlaybackController: AVPictureInPictureControllerDelegate {
 // MARK: - Custom AVPlayerLayer Surfaces (iOS + macOS)
 
 #if os(iOS)
-private final class PlayerLayerUIView: UIView {
-    weak var hostedLayer: AVPlayerLayer?
+/// Native `AVPlayerLayer`-backed UIView (Apple-recommended pattern for PiP & auto-PiP).
+/// Using `layerClass == AVPlayerLayer.self` guarantees the layer is never detached or stuck at zero bounds.
+private final class PlayerLayerHostUIView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
 
-    func attach(_ playerLayer: AVPlayerLayer) {
-        if hostedLayer !== playerLayer || playerLayer.superlayer !== layer {
-            hostedLayer = playerLayer
-            layer.addSublayer(playerLayer)
-        }
-        setNeedsLayout()
-        layoutIfNeeded()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        guard let hostedLayer, hostedLayer.superlayer === layer else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        hostedLayer.frame = bounds
-        CATransaction.commit()
+    var playerLayer: AVPlayerLayer {
+        layer as! AVPlayerLayer
     }
 }
 
@@ -1282,11 +1304,11 @@ private struct PlayerLayerSurface: UIViewRepresentable {
         Coordinator(controller: controller)
     }
 
-    func makeUIView(context: Context) -> PlayerLayerUIView {
-        let view = PlayerLayerUIView()
+    func makeUIView(context: Context) -> PlayerLayerHostUIView {
+        let view = PlayerLayerHostUIView()
         view.backgroundColor = .black
-        controller.sharedPlayerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
-        view.attach(controller.sharedPlayerLayer)
+        view.playerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        controller.bind(playerLayer: view.playerLayer, hostView: view)
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         tap.cancelsTouchesInView = false
@@ -1303,13 +1325,13 @@ private struct PlayerLayerSurface: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: PlayerLayerUIView, context: Context) {
+    func updateUIView(_ uiView: PlayerLayerHostUIView, context: Context) {
         context.coordinator.controller = controller
         let targetGravity: AVLayerVideoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
-        if controller.sharedPlayerLayer.videoGravity != targetGravity {
-            controller.sharedPlayerLayer.videoGravity = targetGravity
+        if uiView.playerLayer.videoGravity != targetGravity {
+            uiView.playerLayer.videoGravity = targetGravity
         }
-        uiView.attach(controller.sharedPlayerLayer)
+        controller.bind(playerLayer: uiView.playerLayer, hostView: uiView)
     }
 
     @MainActor
@@ -1365,51 +1387,24 @@ struct AirPlayRoutePicker: UIViewRepresentable {
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
-
-struct MiniPlayerVideoPreview: UIViewRepresentable {
-    let controller: PlaybackController
-
-    func makeUIView(context: Context) -> UIView {
-        let view = PlayerLayerUIView()
-        view.backgroundColor = .black
-        controller.sharedPlayerLayer.videoGravity = .resizeAspectFill
-        view.attach(controller.sharedPlayerLayer)
-        return view
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {
-        guard let host = uiView as? PlayerLayerUIView else { return }
-        controller.sharedPlayerLayer.videoGravity = .resizeAspectFill
-        host.attach(controller.sharedPlayerLayer)
-    }
-}
 #elseif os(macOS)
 private final class PlayerLayerNSView: NSView {
-    weak var hostedLayer: AVPlayerLayer?
+    let playerLayer = AVPlayerLayer()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
+        layer?.addSublayer(playerLayer)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func attach(_ playerLayer: AVPlayerLayer) {
-        if hostedLayer !== playerLayer || playerLayer.superlayer !== layer {
-            hostedLayer = playerLayer
-            layer?.addSublayer(playerLayer)
-        }
-        needsLayout = true
-        layoutSubtreeIfNeeded()
-    }
-
     override func layout() {
         super.layout()
-        guard let hostedLayer, hostedLayer.superlayer === layer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        hostedLayer.frame = bounds
+        playerLayer.frame = bounds
         CATransaction.commit()
     }
 }
@@ -1420,31 +1415,17 @@ private struct PlayerLayerSurface: NSViewRepresentable {
 
     func makeNSView(context: Context) -> PlayerLayerNSView {
         let view = PlayerLayerNSView()
-        controller.sharedPlayerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
-        view.attach(controller.sharedPlayerLayer)
+        view.playerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        controller.bind(playerLayer: view.playerLayer)
         return view
     }
 
     func updateNSView(_ nsView: PlayerLayerNSView, context: Context) {
-        controller.sharedPlayerLayer.videoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
-        nsView.attach(controller.sharedPlayerLayer)
-    }
-}
-
-struct MiniPlayerVideoPreview: NSViewRepresentable {
-    let controller: PlaybackController
-
-    func makeNSView(context: Context) -> NSView {
-        let view = PlayerLayerNSView()
-        controller.sharedPlayerLayer.videoGravity = .resizeAspectFill
-        view.attach(controller.sharedPlayerLayer)
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        guard let host = nsView as? PlayerLayerNSView else { return }
-        controller.sharedPlayerLayer.videoGravity = .resizeAspectFill
-        host.attach(controller.sharedPlayerLayer)
+        let targetGravity: AVLayerVideoGravity = isAspectFill ? .resizeAspectFill : .resizeAspect
+        if nsView.playerLayer.videoGravity != targetGravity {
+            nsView.playerLayer.videoGravity = targetGravity
+        }
+        controller.bind(playerLayer: nsView.playerLayer)
     }
 }
 
@@ -1464,6 +1445,7 @@ struct AirPlayRoutePicker: NSViewRepresentable {
 struct PlayerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var playback: PlaybackController
+    let isExpanded: Bool
     let onMinimize: () -> Void
     let onClose: () -> Void
 
@@ -1474,10 +1456,12 @@ struct PlayerView: View {
 
     init(
         playback: PlaybackController,
+        isExpanded: Bool = true,
         onMinimize: @escaping () -> Void,
         onClose: @escaping () -> Void
     ) {
         self.playback = playback
+        self.isExpanded = isExpanded
         self.onMinimize = onMinimize
         self.onClose = onClose
     }
@@ -1697,8 +1681,8 @@ struct PlayerView: View {
         .background(Color.black.ignoresSafeArea())
         .foregroundStyle(.white)
         #if os(iOS)
-        .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
+        .statusBarHidden(isExpanded)
+        .persistentSystemOverlays(isExpanded ? .hidden : .automatic)
         #endif
         .onAppear {
             if ProcessInfo.processInfo.arguments.contains("-anishelf-demo-opskip") && playback.time < 1 {

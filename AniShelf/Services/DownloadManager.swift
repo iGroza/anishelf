@@ -64,6 +64,7 @@ final class DownloadManager: NSObject, ObservableObject {
     static let shared = DownloadManager()
 
     @Published private(set) var records: [DownloadRecord] = []
+    @Published private(set) var resolvingEpisodeIDs: Set<String> = []
     @Published private(set) var episodeSizes: [String: Int64] = [:]
     @Published private(set) var totalDownloadedBytes: Int64 = 0
     @Published private(set) var deviceFreeBytes: Int64 = 0
@@ -74,7 +75,6 @@ final class DownloadManager: NSObject, ObservableObject {
     private var manualSession: AVAssetDownloadURLSession!
     private var automaticSession: AVAssetDownloadURLSession!
     private var tasks: [String: AVAssetDownloadTask] = [:]
-    private var resolvingEpisodeIDs: Set<String> = []
     private var resolveTasks: [String: Task<Void, Never>] = [:]
     private var restored = false
     private var reconciling = false
@@ -84,41 +84,88 @@ final class DownloadManager: NSObject, ObservableObject {
     private override init() {
         super.init()
         records = DiskStore.read([DownloadRecord].self, name: persistenceName) ?? []
+        if Self.sanitizeRecords(&records) {
+            _ = try? DiskStore.write(records, name: persistenceName)
+        }
         suppressedEpisodeIDs = Set(DiskStore.read([String].self, name: suppressionsName) ?? [])
         manualSession = makeSession(automatic: false)
         automaticSession = makeSession(automatic: true)
         Task { await reconcile() }
     }
 
-    private func makeSession(automatic: Bool) -> AVAssetDownloadURLSession {
+    nonisolated static func sanitizedMetadata(_ anime: Anime) -> Anime {
+        var metadata = anime
+        metadata.episodes = nil
+        metadata.dubs = nil
+        metadata.description = nil
+        return metadata
+    }
+
+    @discardableResult
+    nonisolated static func sanitizeRecords(_ records: inout [DownloadRecord]) -> Bool {
+        var changed = false
+        for index in records.indices {
+            if records[index].anime.episodes != nil
+                || records[index].anime.dubs != nil
+                || records[index].anime.description != nil {
+                records[index].anime = sanitizedMetadata(records[index].anime)
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    nonisolated static func sessionConfiguration(
+        automatic: Bool,
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier
+    ) -> URLSessionConfiguration {
         let suffix = automatic ? "automatic" : "manual"
-        let prefix = Bundle.main.bundleIdentifier ?? "dev.igroza.AniShelf"
+        let prefix = bundleIdentifier ?? "dev.igroza.AniShelf"
         let configuration = URLSessionConfiguration.background(withIdentifier: "\(prefix).downloads.\(suffix)")
-        configuration.isDiscretionary = automatic
+        // Keep non-discretionary so look-ahead downloads start immediately instead of waiting overnight.
+        configuration.isDiscretionary = false
         configuration.sessionSendsLaunchEvents = true
         configuration.allowsCellularAccess = true
+        return configuration
+    }
+
+    private func makeSession(automatic: Bool) -> AVAssetDownloadURLSession {
+        let configuration = Self.sessionConfiguration(automatic: automatic)
         return AVAssetDownloadURLSession(configuration: configuration, assetDownloadDelegate: self, delegateQueue: .main)
     }
 
     func enqueue(anime: Anime, episode: Episode, automatic: Bool = false) {
-        if automatic && suppressedEpisodeIDs.contains(episode.id) { return }
-        if !automatic { suppressedEpisodeIDs.remove(episode.id) }
-        guard !records.contains(where: { $0.id == episode.id }) else { return }
+        enqueueBatch(anime: anime, episodes: [episode], automatic: automatic)
+    }
+
+    func enqueueBatch(anime: Anime, episodes: [Episode], automatic: Bool = false) {
+        guard !episodes.isEmpty else { return }
         let quality = LibraryStore.shared.preferences.quality
-        guard episode.isStreamable else { return }
-        var metadata = anime
-        metadata.episodes = nil
-        records.append(
-            DownloadRecord(
-                id: episode.id,
-                anime: metadata,
-                episode: episode,
-                status: .queued,
-                progress: 0,
-                automatic: automatic,
-                quality: quality
+        let metadata = Self.sanitizedMetadata(anime)
+        var existingIDs = Set(records.map(\.id))
+        var addedAny = false
+
+        for episode in episodes {
+            if automatic && suppressedEpisodeIDs.contains(episode.id) { continue }
+            if !automatic { suppressedEpisodeIDs.remove(episode.id) }
+            guard !existingIDs.contains(episode.id) else { continue }
+            guard episode.isStreamable else { continue }
+            existingIDs.insert(episode.id)
+            records.append(
+                DownloadRecord(
+                    id: episode.id,
+                    anime: metadata,
+                    episode: episode,
+                    status: .queued,
+                    progress: 0,
+                    automatic: automatic,
+                    quality: quality
+                )
             )
-        )
+            addedAny = true
+        }
+
+        guard addedAny else { return }
         guard persist() else { return }
         drainQueue()
     }

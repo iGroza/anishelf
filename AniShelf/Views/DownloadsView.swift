@@ -300,6 +300,10 @@ struct DownloadsView: View {
             if record.status == .downloading {
                 ProgressView(value: min(1, max(0, record.progress)))
                     .tint(ShelfStyle.accent)
+            } else if record.status == .queued && downloads.resolvingEpisodeIDs.contains(record.id) {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(ShelfStyle.accent)
             }
             if let error = record.error, record.status == .failed {
                 Text(error)
@@ -341,7 +345,11 @@ struct DownloadsView: View {
     private func status(_ record: DownloadRecord) -> String {
         let prefix = record.automatic ? "Автозагрузка · " : ""
         switch record.status {
-        case .queued: return prefix + "В очереди"
+        case .queued:
+            if downloads.resolvingEpisodeIDs.contains(record.id) {
+                return prefix + "Подготовка…"
+            }
+            return prefix + "В очереди"
         case .downloading: return prefix + "\(Int(min(1, max(0, record.progress)) * 100))%"
         case .completed:
             return downloads.localURL(episodeID: record.id) == nil ? "Файл удалён системой" : "Доступно без сети"

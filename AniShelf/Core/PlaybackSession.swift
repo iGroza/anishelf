@@ -68,10 +68,11 @@ final class PlaybackSession: ObservableObject {
     }
 
     func expand() {
-        guard controller != nil else { return }
+        guard let controller else { return }
         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
             presentation = .expanded
         }
+        controller.refreshVideoRendering()
     }
 
     func handlePiPStarted() {
@@ -82,10 +83,11 @@ final class PlaybackSession: ObservableObject {
     }
 
     func handlePiPRestoreUI() {
-        guard controller != nil else { return }
+        guard let controller else { return }
         withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
             presentation = .expanded
         }
+        controller.refreshVideoRendering()
     }
 
     func close() {

@@ -20,7 +20,7 @@ final class LibraryStore: ObservableObject {
             }
             save()
             if oldValue.lookAhead != preferences.lookAhead {
-                fillDownloadWindow()
+                scheduleFillDownloadWindow()
             }
             if !oldValue.autoCleanupWatched && preferences.autoCleanupWatched {
                 DownloadManager.shared.runAutoCleanup(
@@ -37,6 +37,7 @@ final class LibraryStore: ObservableObject {
     private let storageName: String
     private var isRestoringSnapshot = false
     private var syncDebounceTask: Task<Void, Never>?
+    private var fillWindowDebounceTask: Task<Void, Never>?
 
     struct Snapshot: Codable {
         var subscriptions: [Subscription]
@@ -311,6 +312,15 @@ final class LibraryStore: ObservableObject {
         DownloadManager.shared.runAutoCleanup()
     }
 
+    private func scheduleFillDownloadWindow() {
+        fillWindowDebounceTask?.cancel()
+        fillWindowDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            self?.fillDownloadWindow()
+        }
+    }
+
     func fillDownloadWindow() {
         for subscription in subscriptions {
             let window = DownloadPlanner.window(
@@ -323,9 +333,11 @@ final class LibraryStore: ObservableObject {
                 animeID: subscription.id,
                 episodeIDs: Set(window.map(\.id))
             )
-            for episode in window {
-                DownloadManager.shared.enqueue(anime: subscription.anime, episode: episode, automatic: true)
-            }
+            DownloadManager.shared.enqueueBatch(
+                anime: subscription.anime,
+                episodes: window,
+                automatic: true
+            )
         }
     }
 
