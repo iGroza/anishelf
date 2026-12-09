@@ -185,37 +185,31 @@ struct CatalogView: View {
 
     private var filterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            ShelfGlassContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    ForEach(CatalogSection.allCases) { item in
-                        let isSelected = (section == item)
-                        Button {
-                            guard section != item else { return }
-                            ShelfHaptics.impact(.light)
-                            withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
-                                section = item
-                            }
-                        } label: {
-                            Label(item.title, systemImage: item.symbol)
-                                .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .foregroundStyle(isSelected ? .white : .secondary)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 9)
-                                .contentShape(Capsule())
+            HStack(spacing: 10) {
+                ForEach(CatalogSection.allCases) { item in
+                    let isSelected = (section == item)
+                    Button {
+                        guard section != item else { return }
+                        ShelfHaptics.impact(.light)
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            section = item
                         }
-                        .buttonStyle(.plain)
-                        .shelfGlass(
-                            isSelected ? .interactive(ShelfStyle.accent) : .interactive(nil),
-                            in: Capsule()
-                        )
-                        .shelfGlassID(item.rawValue, in: filterNamespace)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    } label: {
+                        Label(item.title, systemImage: item.symbol)
+                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(isSelected ? .white : .secondary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .shelfPillSurface(tint: isSelected ? ShelfStyle.accent : nil)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
-                .padding(.vertical, 2)
             }
+            .padding(.vertical, 2)
         }
     }
 
@@ -243,7 +237,7 @@ struct CatalogView: View {
                 Task { await model.more() }
             }
             .frame(maxWidth: .infinity)
-            .shelfGlassButton()
+            .shelfSurfaceButton()
         } else if model.anime.isEmpty {
             ContentUnavailableView.search(text: search)
         }
@@ -262,22 +256,24 @@ struct CatalogView: View {
         } else if model.groupedSchedule.isEmpty {
             ContentUnavailableView("Расписание пусто", systemImage: "calendar")
         } else {
-            ForEach(model.groupedSchedule, id: \.dayOrder) { group in
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(group.dayTitle)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
+            LazyVStack(alignment: .leading, spacing: 20) {
+                ForEach(model.groupedSchedule, id: \.dayOrder) { group in
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(group.dayTitle)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .shelfPillSurface(tint: ShelfStyle.accent)
 
-                    LazyVGrid(columns: columns, alignment: .leading, spacing: 20) {
-                        ForEach(group.entries) { entry in
-                            NavigationLink { DetailView(animeID: entry.release.id) } label: {
-                                AnimeCard(anime: entry.release)
+                        LazyVGrid(columns: columns, alignment: .leading, spacing: 20) {
+                            ForEach(group.entries) { entry in
+                                NavigationLink { DetailView(animeID: entry.release.id) } label: {
+                                    AnimeCard(anime: entry.release)
+                                }
+                                .buttonStyle(.plain)
+                                .animeCardContextMenu(for: entry.release)
                             }
-                            .buttonStyle(.plain)
-                            .animeCardContextMenu(for: entry.release)
                         }
                     }
                 }

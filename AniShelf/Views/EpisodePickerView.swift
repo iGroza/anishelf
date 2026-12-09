@@ -2,6 +2,7 @@ import SwiftUI
 
 struct DubSwitcherPill: View {
     let anime: Anime
+    var useGlass: Bool = false
     @EnvironmentObject private var library: LibraryStore
     var onSelectDub: ((DubTrack) -> Void)?
 
@@ -48,9 +49,22 @@ struct DubSwitcherPill: View {
             .foregroundStyle(.white)
             .padding(.horizontal, 11)
             .padding(.vertical, 6)
-            .shelfGlass(.interactive(nil), in: Capsule())
+            .modifier(DubPillSurfaceModifier(useGlass: useGlass))
         }
         .accessibilityLabel("Озвучка: \(currentDub.title)")
+    }
+}
+
+private struct DubPillSurfaceModifier: ViewModifier {
+    let useGlass: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if useGlass {
+            content.shelfGlass(.interactive(nil), in: Capsule())
+        } else {
+            content.shelfPillSurface()
+        }
     }
 }
 
@@ -291,7 +305,7 @@ struct EpisodePickerView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .shelfGlass(.regular, in: Capsule())
+                .shelfPillSurface()
 
                 if isSearchFocused {
                     Button("Готово") {
@@ -316,7 +330,7 @@ struct EpisodePickerView: View {
                         .frame(width: 38, height: 38)
                 }
                 .buttonStyle(.plain)
-                .shelfGlass(.interactive(nil), in: Circle())
+                .shelfCircleSurface()
                 .accessibilityLabel(sortOrder.title)
             }
 
@@ -340,7 +354,7 @@ struct EpisodePickerView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .shelfGlass(.interactive(ShelfStyle.accent), in: Capsule())
+                    .shelfPillSurface(tint: ShelfStyle.accent)
                 }
                 .buttonStyle(.plain)
                 .transition(.scale(scale: 0.96).combined(with: .opacity))
@@ -349,62 +363,56 @@ struct EpisodePickerView: View {
             // Range chips for long series (hidden while searching so search spans all episodes)
             if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !buckets.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    ShelfGlassContainer(spacing: 8) {
-                        HStack(spacing: 8) {
-                            ForEach(buckets) { bucket in
-                                let isSelected = (selectedBucket == bucket)
-                                Button {
-                                    isSearchFocused = false
-                                    ShelfHaptics.impact(.light)
-                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                                        selectedBucket = bucket
-                                    }
-                                } label: {
-                                    Text(bucket.title)
-                                        .font(.caption.weight(isSelected ? .bold : .medium).monospacedDigit())
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .foregroundStyle(isSelected ? .white : .secondary)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
+                    HStack(spacing: 8) {
+                        ForEach(buckets) { bucket in
+                            let isSelected = (selectedBucket == bucket)
+                            Button {
+                                isSearchFocused = false
+                                ShelfHaptics.impact(.light)
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    selectedBucket = bucket
                                 }
-                                .buttonStyle(.plain)
-                                .shelfGlass(
-                                    isSelected ? .interactive(ShelfStyle.accent) : .interactive(nil),
-                                    in: Capsule()
-                                )
-                                .shelfGlassID(bucket.id, in: rangeNamespace)
+                            } label: {
+                                Text(bucket.title)
+                                    .font(.caption.weight(isSelected ? .bold : .medium).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(isSelected ? .white : .secondary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
                             }
-
-                            if let target = recommendedID {
-                                Button {
-                                    isSearchFocused = false
-                                    ShelfHaptics.impact(.light)
-                                    if let bucket = EpisodePickerEngine.bucketContaining(
-                                        episodeID: target,
-                                        in: allEpisodes,
-                                        buckets: buckets
-                                    ) {
-                                        selectedBucket = bucket
-                                    }
-                                    withAnimation(.easeInOut(duration: 0.25)) {
-                                        scrollProxy.scrollTo(target, anchor: .center)
-                                    }
-                                } label: {
-                                    Label("К текущей", systemImage: "scope")
-                                        .font(.caption.weight(.semibold))
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                        .foregroundStyle(ShelfStyle.accent)
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 7)
-                                }
-                                .buttonStyle(.plain)
-                                .shelfGlass(.clear, in: Capsule())
-                            }
+                            .buttonStyle(.plain)
+                            .shelfPillSurface(tint: isSelected ? ShelfStyle.accent : nil)
                         }
-                        .padding(.vertical, 2)
+
+                        if let target = recommendedID {
+                            Button {
+                                isSearchFocused = false
+                                ShelfHaptics.impact(.light)
+                                if let bucket = EpisodePickerEngine.bucketContaining(
+                                    episodeID: target,
+                                    in: allEpisodes,
+                                    buckets: buckets
+                                ) {
+                                    selectedBucket = bucket
+                                }
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    scrollProxy.scrollTo(target, anchor: .center)
+                                }
+                            } label: {
+                                Label("К текущей", systemImage: "scope")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(ShelfStyle.accent)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                            }
+                            .buttonStyle(.plain)
+                            .shelfPillSurface()
+                        }
                     }
+                    .padding(.vertical, 2)
                 }
             }
         }
@@ -420,10 +428,10 @@ struct EpisodePickerRow: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var downloads: DownloadManager
 
-    private var record: DownloadRecord? { downloads.records.first { $0.id == episode.id } }
+    private var record: DownloadRecord? { downloads.record(forEpisodeID: episode.id) }
     private var progress: PlaybackProgress? { library.progressFor(episode) }
     private var playable: Bool {
-        downloads.localURL(episodeID: episode.id) != nil
+        downloads.isDownloadedLocally(episodeID: episode.id)
             || episode.isStreamable
     }
 
@@ -447,7 +455,7 @@ struct EpisodePickerRow: View {
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
-                                    .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
+                                    .shelfPillSurface(tint: ShelfStyle.accent)
                             }
                         }
 
@@ -491,7 +499,7 @@ struct EpisodePickerRow: View {
                             // Only show positive/active download states inline with episode metadata;
                             // completed downloads use a compact icon instead of verbose text.
                             if let record, record.status != .failed {
-                                if record.status == .completed {
+                                if downloads.isDownloadedLocally(episodeID: record.id) {
                                     Image(systemName: "arrow.down.circle.fill")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(ShelfStyle.accent)

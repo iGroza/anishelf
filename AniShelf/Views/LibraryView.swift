@@ -162,7 +162,7 @@ struct LibraryView: View {
                         Label(L10n.t("Очистить", "Clear"), systemImage: "trash")
                             .font(.caption.weight(.semibold))
                     }
-                    .shelfGlassButton()
+                    .shelfSurfaceButton()
                 }
 
                 ForEach(library.groupedWatchHistory) { group in
@@ -240,7 +240,7 @@ struct LibraryView: View {
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .shelfGlass(.clear, in: Capsule())
+                .shelfPillSurface()
         }
 
         if library.subscriptions.isEmpty {
@@ -278,9 +278,17 @@ struct LibraryView: View {
                 ))
             )
         } else {
-            VStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 20) {
                 ForEach(groupedSchedule) { bucket in
-                    VStack(alignment: .leading, spacing: 10) {
+                    Section {
+                        ForEach(bucket.items, id: \.subscription.id) { item in
+                            NavigationLink { DetailView(animeID: item.subscription.id) } label: {
+                                scheduleRow(anime: item.subscription.anime, entry: item.entry)
+                            }
+                            .buttonStyle(.plain)
+                            .animeCardContextMenu(for: item.subscription.anime)
+                        }
+                    } header: {
                         HStack {
                             Text(bucket.group.title)
                                 .font(.headline)
@@ -288,14 +296,6 @@ struct LibraryView: View {
                             Text("\(bucket.items.count)")
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.secondary)
-                        }
-
-                        ForEach(bucket.items, id: \.subscription.id) { item in
-                            NavigationLink { DetailView(animeID: item.subscription.id) } label: {
-                                scheduleRow(anime: item.subscription.anime, entry: item.entry)
-                            }
-                            .buttonStyle(.plain)
-                            .animeCardContextMenu(for: item.subscription.anime)
                         }
                     }
                 }
@@ -305,12 +305,12 @@ struct LibraryView: View {
 
     private func scheduleRow(anime: Anime, entry: ShelfReleaseEntry) -> some View {
         HStack(spacing: 12) {
-            PosterView(url: anime.posterURL)
+            PosterView(url: anime.posterURL, maxPixelSize: 180)
                 .frame(width: 48, height: 68)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
                 )
 
             VStack(alignment: .leading, spacing: 5) {
@@ -332,7 +332,7 @@ struct LibraryView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
+                    .shelfPillSurface(tint: ShelfStyle.accent)
             } else {
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
@@ -340,11 +340,7 @@ struct LibraryView: View {
             }
         }
         .padding(12)
-        .background(ShelfStyle.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
-        )
+        .shelfCardSurface(cornerRadius: 16)
     }
 
     private func continueRow(_ item: PlaybackSelection) -> some View {
@@ -358,59 +354,57 @@ struct LibraryView: View {
             ShelfHaptics.impact(.light)
             selection = item
         } label: {
-            ZStack(alignment: .leading) {
-                PosterView(url: item.anime.posterURL)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 100)
-                    .blur(radius: 22)
-                    .overlay(ShelfStyle.card.opacity(0.74))
-                    .clipped()
+            HStack(spacing: 14) {
+                PosterView(url: item.anime.posterURL, maxPixelSize: 180)
+                    .frame(width: 56, height: 80)
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                    )
 
-                HStack(spacing: 14) {
-                    PosterView(url: item.anime.posterURL)
-                        .frame(width: 56, height: 80)
-                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
-                        )
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(item.anime.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        HStack(spacing: 8) {
-                            Text(item.episode.title)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.75))
-                                .lineLimit(2)
-                            Text("\(Int(fraction * 100))%")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
-                        }
-                        ProgressView(value: fraction)
-                            .tint(ShelfStyle.accent)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "play.fill")
-                        .font(.subheadline.weight(.bold))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(item.anime.title)
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
-                        .shelfGlass(.interactive(ShelfStyle.accent), in: Circle())
+                        .lineLimit(1)
+                    HStack(spacing: 8) {
+                        Text(item.episode.title)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.75))
+                            .lineLimit(2)
+                        Text("\(Int(fraction * 100))%")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .shelfPillSurface(tint: ShelfStyle.accent)
+                    }
+                    ProgressView(value: fraction)
+                        .tint(ShelfStyle.accent)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "play.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .shelfCircleSurface(tint: ShelfStyle.accent)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                LinearGradient(
+                    colors: [ShelfStyle.accent.opacity(0.16), Color.white.opacity(0.06)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
             )
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }

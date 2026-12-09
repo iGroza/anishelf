@@ -131,37 +131,37 @@ actor EpisodeMetadataService {
     }
 
     nonisolated static func parseAniZip(data: Data) -> ExternalAnimeMeta {
-        struct Response: Decodable {
-            struct EpisodeEntry: Decodable {
-                var title: [String: String]?
-                var runtime: Int?
-                var length: Int?
-                var absoluteEpisodeNumber: Int?
-            }
-            var episodeCount: Int?
-            var episodes: [String: EpisodeEntry]?
-        }
-
-        guard let decoded = try? JSONDecoder().decode(Response.self, from: data) else {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return ExternalAnimeMeta(episodeCount: nil, episodes: [:])
         }
 
+        func parseInt(_ value: Any?) -> Int? {
+            if let i = value as? Int { return i }
+            if let d = value as? Double, d.isFinite { return Int(d.rounded()) }
+            if let s = value as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return nil
+        }
+
         var map: [Int: ExternalEpisodeMeta] = [:]
-        for (key, entry) in decoded.episodes ?? [:] {
-            guard let epNum = Int(key), epNum > 0, epNum < 100_000 else { continue }
-            let preferredTitle = pickTitle(from: entry.title)
-            let minutes = entry.runtime ?? entry.length
-            let durationSec: Int? = {
-                guard let minutes, minutes > 0, minutes <= 1440 else { return nil }
-                return minutes * 60
-            }()
-            if preferredTitle != nil || durationSec != nil {
-                map[epNum] = ExternalEpisodeMeta(title: preferredTitle, durationSeconds: durationSec)
+        if let episodesDict = root["episodes"] as? [String: Any] {
+            for (key, rawEntry) in episodesDict {
+                guard let epNum = Int(key), epNum > 0, epNum < 100_000,
+                      let entry = rawEntry as? [String: Any] else { continue }
+                let rawTitles = entry["title"] as? [String: Any]
+                let preferredTitle = pickTitle(from: rawTitles)
+                let minutes = parseInt(entry["runtime"]) ?? parseInt(entry["length"])
+                let durationSec: Int? = {
+                    guard let minutes, minutes > 0, minutes <= 1440 else { return nil }
+                    return minutes * 60
+                }()
+                if preferredTitle != nil || durationSec != nil {
+                    map[epNum] = ExternalEpisodeMeta(title: preferredTitle, durationSeconds: durationSec)
+                }
             }
         }
 
         let safeCount: Int? = {
-            guard let c = decoded.episodeCount, c > 0, c < 100_000 else { return nil }
+            guard let c = parseInt(root["episodeCount"]), c > 0, c < 100_000 else { return nil }
             return c
         }()
         return ExternalAnimeMeta(episodeCount: safeCount, episodes: map)
@@ -194,12 +194,15 @@ actor EpisodeMetadataService {
         return map
     }
 
-    private nonisolated static func pickTitle(from titles: [String: String]?) -> String? {
+    private nonisolated static func pickTitle(from titles: [String: Any]?) -> String? {
         guard let titles else { return nil }
         let order = L10n.isEnglish ? ["en", "ru", "x-jat", "ja"] : ["ru", "en", "x-jat", "ja"]
         for key in order {
-            if let raw = titles[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                return raw
+            if let raw = titles[key] as? String {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
             }
         }
         return nil

@@ -633,11 +633,11 @@ struct ShelfErrorView: View {
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
             Button(L10n.t("Попробовать снова", "Try Again"), action: retry)
-                .shelfGlassButton()
+                .shelfSurfaceButton()
         }
         .padding(24)
         .frame(maxWidth: .infinity)
-        .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shelfCardSurface(cornerRadius: 22)
     }
 }
 

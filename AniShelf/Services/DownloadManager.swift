@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import Network
 
 enum DownloadStatus: String, Codable {
     case queued, downloading, completed, failed
@@ -63,15 +64,23 @@ enum DownloadStorageCalculator {
 final class DownloadManager: NSObject, ObservableObject {
     static let shared = DownloadManager()
 
-    @Published private(set) var records: [DownloadRecord] = []
+    @Published private(set) var records: [DownloadRecord] = [] {
+        didSet {
+            rebuildInMemoryIndexes()
+        }
+    }
     @Published private(set) var resolvingEpisodeIDs: Set<String> = []
     @Published private(set) var episodeSizes: [String: Int64] = [:]
     @Published private(set) var totalDownloadedBytes: Int64 = 0
     @Published private(set) var deviceFreeBytes: Int64 = 0
     @Published var errorMessage: String?
 
+    private(set) var recordsByID: [String: DownloadRecord] = [:]
+    private(set) var completedLocalIDs: Set<String> = []
+
     private let persistenceName = "downloads.json"
     private let suppressionsName = "download-suppressions.json"
+    private let maxAutoRetriesPerSession = 3
     private var manualSession: AVAssetDownloadURLSession!
     private var automaticSession: AVAssetDownloadURLSession!
     private var tasks: [String: AVAssetDownloadTask] = [:]
@@ -80,6 +89,10 @@ final class DownloadManager: NSObject, ObservableObject {
     private var reconciling = false
     private var suppressedEpisodeIDs: Set<String> = []
     private var backgroundCompletions: [String: () -> Void] = [:]
+    private var autoRetryCounts: [String: Int] = [:]
+    private var pathMonitor: NWPathMonitor?
+    private var isNetworkSatisfied = true
+    private var isOnExpensiveNetwork = false
 
     private override init() {
         super.init()
@@ -87,10 +100,60 @@ final class DownloadManager: NSObject, ObservableObject {
         if Self.sanitizeRecords(&records) {
             _ = try? DiskStore.write(records, name: persistenceName)
         }
+        rebuildInMemoryIndexes()
         suppressedEpisodeIDs = Set(DiskStore.read([String].self, name: suppressionsName) ?? [])
         manualSession = makeSession(automatic: false)
         automaticSession = makeSession(automatic: true)
-        Task { await reconcile() }
+        startNetworkMonitoringIfNeeded()
+        Task { await reconcile(autoRetryFailed: true) }
+    }
+
+    var hasIncompleteDownloads: Bool {
+        records.contains { $0.status == .failed || $0.status == .queued || $0.status == .downloading }
+    }
+
+    /// O(1) in-memory lookup (zero disk syscalls during scroll).
+    func record(forEpisodeID id: String) -> DownloadRecord? {
+        recordsByID[id]
+    }
+
+    /// O(1) in-memory offline-availability check (zero `FileManager.fileExists` syscalls during scroll).
+    func isDownloadedLocally(episodeID: String) -> Bool {
+        completedLocalIDs.contains(episodeID)
+    }
+
+    private func rebuildInMemoryIndexes() {
+        var byID: [String: DownloadRecord] = Dictionary(minimumCapacity: records.count)
+        var completed: Set<String> = []
+        for rec in records {
+            byID[rec.id] = rec
+            if rec.status == .completed, rec.localPath != nil {
+                completed.insert(rec.id)
+            }
+        }
+        recordsByID = byID
+        completedLocalIDs = completed
+    }
+
+    private func startNetworkMonitoringIfNeeded() {
+        guard !AniShelfApp.isTesting, pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = (path.status == .satisfied)
+            let expensive = path.isExpensive
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasSatisfied = self.isNetworkSatisfied
+                let wasExpensive = self.isOnExpensiveNetwork
+                self.isNetworkSatisfied = satisfied
+                self.isOnExpensiveNetwork = expensive
+                if satisfied && (!wasSatisfied || (wasExpensive && !expensive)) && self.hasIncompleteDownloads {
+                    await self.reconcile(autoRetryFailed: true)
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "personal.anishelf.downloads.network"))
+        pathMonitor = monitor
     }
 
     nonisolated static func sanitizedMetadata(_ anime: Anime) -> Anime {
@@ -321,6 +384,7 @@ final class DownloadManager: NSObject, ObservableObject {
         guard let index = records.firstIndex(where: { $0.id == record.id }),
               records[index].status == .failed else { return }
         suppressedEpisodeIDs.remove(record.id)
+        autoRetryCounts.removeValue(forKey: record.id)
         if let oldAttempt = records[index].attemptID {
             tasks[oldAttempt]?.cancel()
             tasks.removeValue(forKey: oldAttempt)
@@ -335,6 +399,84 @@ final class DownloadManager: NSObject, ObservableObject {
         records[index].quality = LibraryStore.shared.preferences.quality
         guard persist() else { return }
         drainQueue()
+    }
+
+    /// Manually restarts all incomplete (.failed or interrupted .downloading) downloads in ascending episode order.
+    func restartAllIncomplete() {
+        let activeAttempts = Set(tasks.keys)
+        let plan = Self.prepareIncompleteForRestart(
+            records: records,
+            activeAttemptIDs: activeAttempts,
+            sessionRetryCounts: [:],
+            maxAutoRetries: Int.max,
+            includeFailed: true
+        )
+        for pending in plan.pendingPathsToDelete {
+            deleteAsset(relativePath: pending)
+        }
+        for id in plan.restartedIDs {
+            suppressedEpisodeIDs.remove(id)
+            autoRetryCounts.removeValue(forKey: id)
+        }
+        records = plan.updatedRecords
+        guard persist() else { return }
+        drainQueue()
+    }
+
+    nonisolated static func prepareIncompleteForRestart(
+        records: [DownloadRecord],
+        activeAttemptIDs: Set<String>,
+        sessionRetryCounts: [String: Int],
+        maxAutoRetries: Int = 3,
+        includeFailed: Bool = true
+    ) -> (updatedRecords: [DownloadRecord], pendingPathsToDelete: [String], restartedIDs: [String]) {
+        var updated = records
+        var pendingToDelete: [String] = []
+        var restartedIDs: [String] = []
+
+        for index in updated.indices {
+            switch updated[index].status {
+            case .completed:
+                continue
+            case .queued:
+                continue
+            case .downloading:
+                let hasLiveTask = updated[index].attemptID.map { activeAttemptIDs.contains($0) } ?? false
+                if !hasLiveTask {
+                    if let pending = updated[index].pendingPath {
+                        pendingToDelete.append(pending)
+                    }
+                    updated[index].attemptID = nil
+                    updated[index].pendingPath = nil
+                    updated[index].error = nil
+                    updated[index].progress = 0
+                    updated[index].status = .queued
+                    restartedIDs.append(updated[index].id)
+                }
+            case .failed:
+                let isLegacyPathError = updated[index].error?.contains("неподдерживаемый путь видео") == true
+                let retriesSoFar = sessionRetryCounts[updated[index].id] ?? 0
+                if isLegacyPathError || (includeFailed && retriesSoFar < maxAutoRetries) {
+                    if let pending = updated[index].pendingPath {
+                        pendingToDelete.append(pending)
+                    }
+                    updated[index].attemptID = nil
+                    updated[index].pendingPath = nil
+                    updated[index].localPath = nil
+                    updated[index].error = nil
+                    updated[index].progress = 0
+                    updated[index].status = .queued
+                    restartedIDs.append(updated[index].id)
+                }
+            }
+        }
+
+        let sortedRestarted = restartedIDs.sorted { lhs, rhs in
+            let lOrd = updated.first(where: { $0.id == lhs })?.episode.ordinal ?? 0
+            let rOrd = updated.first(where: { $0.id == rhs })?.episode.ordinal ?? 0
+            return lOrd < rOrd
+        }
+        return (updated, pendingToDelete, sortedRestarted)
     }
 
     func cancelAutomatic(animeID: Int) {
@@ -395,7 +537,7 @@ final class DownloadManager: NSObject, ObservableObject {
         return url
     }
 
-    func reconcile() async {
+    func reconcile(autoRetryFailed: Bool = true) async {
         guard !reconciling else { return }
         reconciling = true
         defer { reconciling = false }
@@ -420,29 +562,30 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         tasks = recovered
 
-        for index in records.indices {
-            if records[index].status == .completed {
-                if localURL(episodeID: records[index].id) == nil {
-                    records[index].status = .failed
-                    records[index].localPath = nil
-                    records[index].error = "Система удалила файл. Нажмите «Повторить», чтобы скачать его снова."
-                }
-            } else if records[index].status == .downloading,
-                      records[index].attemptID.flatMap({ tasks[$0] }) == nil {
-                deleteAsset(relativePath: records[index].pendingPath)
-                records[index].pendingPath = nil
+        for index in records.indices where records[index].status == .completed {
+            if localURL(episodeID: records[index].id) == nil {
                 records[index].status = .failed
-                records[index].error = "Загрузка прервана. Нажмите «Повторить»."
-            } else if records[index].status == .failed,
-                      let err = records[index].error,
-                      err.contains("неподдерживаемый путь видео") {
-                // Self-heal records that failed under the old strict bundle-prefix check.
-                records[index].status = .queued
-                records[index].error = nil
-                records[index].attemptID = nil
-                records[index].pendingPath = nil
+                records[index].localPath = nil
+                records[index].error = "Система удалила файл. Нажмите «Повторить», чтобы скачать его снова."
             }
         }
+
+        let plan = Self.prepareIncompleteForRestart(
+            records: records,
+            activeAttemptIDs: Set(tasks.keys),
+            sessionRetryCounts: autoRetryCounts,
+            maxAutoRetries: maxAutoRetriesPerSession,
+            includeFailed: autoRetryFailed
+        )
+        for pending in plan.pendingPathsToDelete {
+            deleteAsset(relativePath: pending)
+        }
+        for id in plan.restartedIDs {
+            if recordsByID[id]?.status == .failed {
+                autoRetryCounts[id, default: 0] += 1
+            }
+        }
+        records = plan.updatedRecords
 
         restored = true
         runAutoCleanup()
@@ -457,16 +600,33 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
+    private func nextQueuedIndex() -> Int? {
+        let manualCandidates = records.indices.filter {
+            records[$0].status == .queued && !records[$0].automatic && !resolvingEpisodeIDs.contains(records[$0].id)
+        }
+        if let bestManual = manualCandidates.min(by: { records[$0].episode.ordinal < records[$1].episode.ordinal }) {
+            return bestManual
+        }
+        let autoCandidates = records.indices.filter {
+            records[$0].status == .queued && !resolvingEpisodeIDs.contains(records[$0].id)
+        }
+        return autoCandidates.min(by: { records[$0].episode.ordinal < records[$1].episode.ordinal })
+    }
+
     private func drainQueue() {
         guard restored else { return }
+        #if os(iOS)
+        guard isNetworkSatisfied else { return }
+        if isOnExpensiveNetwork && !LibraryStore.shared.preferences.allowsCellular {
+            return
+        }
+        #endif
         while tasks.count + resolvingEpisodeIDs.count < 2 {
-            guard let index = records.firstIndex(where: { $0.status == .queued && !$0.automatic && !resolvingEpisodeIDs.contains($0.id) })
-                    ?? records.firstIndex(where: { $0.status == .queued && !resolvingEpisodeIDs.contains($0.id) }) else { return }
+            guard let index = nextQueuedIndex() else { return }
             let record = records[index]
             let quality = record.quality ?? LibraryStore.shared.preferences.quality
-            if let url = record.episode.streamURL(quality: quality) {
-                startAssetDownload(at: index, url: url, quality: quality)
-            } else if let kodikRef = record.episode.kodik {
+            // Prefer fresh Kodik stream resolution so expired CDN links recover automatically on restart.
+            if let kodikRef = record.episode.kodik {
                 let episodeID = record.id
                 resolvingEpisodeIDs.insert(episodeID)
                 resolveTasks[episodeID] = Task { [weak self] in
@@ -498,6 +658,8 @@ final class DownloadManager: NSObject, ObservableObject {
                         }
                     }
                 }
+            } else if let url = record.episode.streamURL(quality: quality) {
+                startAssetDownload(at: index, url: url, quality: quality)
             } else {
                 fail(index: index, message: "Ссылка выбранного качества недоступна.")
             }

@@ -2136,7 +2136,7 @@ struct PlayerView: View {
 
     private var rightActionControls: some View {
         HStack(spacing: 8) {
-            DubSwitcherPill(anime: playback.anime) { dub in
+            DubSwitcherPill(anime: playback.anime, useGlass: true) { dub in
                 playback.switchDub(dub)
             }
             .simultaneousGesture(TapGesture().onEnded {

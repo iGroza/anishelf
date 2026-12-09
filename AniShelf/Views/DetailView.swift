@@ -42,12 +42,12 @@ struct DetailView: View {
                                     Text("Сохранённая версия").font(.subheadline.weight(.semibold))
                                     Text(error).font(.caption).foregroundStyle(.secondary)
                                     Button("Обновить") { Task { await load() } }
-                                        .shelfGlassButton()
+                                        .shelfSurfaceButton()
                                 }
                             }
                             .padding(14)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .shelfCardSurface(cornerRadius: 18)
                         }
 
                         if let description = anime.description, !description.isEmpty {
@@ -119,7 +119,7 @@ struct DetailView: View {
     private func heroHeader(_ anime: Anime) -> some View {
         ZStack(alignment: .bottomLeading) {
             // Full-bleed blurred poster backdrop with Liquid Glass background extension.
-            PosterView(url: anime.posterURL)
+            PosterView(url: anime.posterURL, maxPixelSize: 320)
                 .frame(maxWidth: .infinity)
                 .frame(height: 360)
                 .blur(radius: 26)
@@ -136,18 +136,18 @@ struct DetailView: View {
                     )
                 }
                 .clipped()
+                .drawingGroup()
                 .shelfBackgroundExtension()
 
             VStack(alignment: .leading, spacing: 18) {
                 HStack(alignment: .bottom, spacing: 18) {
-                    PosterView(url: anime.posterURL)
+                    PosterView(url: anime.posterURL, maxPixelSize: 420)
                         .frame(width: 122, height: 176)
                         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 18, style: .continuous)
                                 .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
                         )
-                        .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text(anime.isOngoing == true ? "ОНГОИНГ" : "РЕЛИЗ")
@@ -156,7 +156,7 @@ struct DetailView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
-                            .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
+                            .shelfPillSurface(tint: ShelfStyle.accent)
 
                         Text(anime.title)
                             .font(.title3.weight(.bold))
@@ -198,7 +198,7 @@ struct DetailView: View {
                                 }
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
-                                .shelfGlass(.regular, in: Capsule())
+                                .shelfPillSurface()
 
                                 if !summary.breakdownText.isEmpty {
                                     Text(summary.breakdownText)
@@ -216,66 +216,62 @@ struct DetailView: View {
 
                 if let genres = anime.genres, !genres.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        ShelfGlassContainer(spacing: 8) {
-                            HStack(spacing: 8) {
-                                ForEach(genres.prefix(6)) { genre in
-                                    Text(genre.name)
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(.white.opacity(0.9))
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .shelfGlass(.clear, in: Capsule())
-                                }
+                        HStack(spacing: 8) {
+                            ForEach(genres.prefix(6)) { genre in
+                                Text(genre.name)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.white.opacity(0.9))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .shelfPillSurface()
                             }
                         }
                     }
                 }
 
-                ShelfGlassContainer(spacing: 12) {
-                    HStack(spacing: 12) {
-                        if let episode = primaryEpisode(for: anime) {
-                            let isResuming = (library.progressFor(episode)?.seconds ?? 0) > 0
-                                && library.progressFor(episode)?.completed != true
-                            Button {
-                                ShelfHaptics.impact(.medium)
-                                selection = PlaybackSelection(anime: anime, episode: episode)
-                            } label: {
-                                Label(
-                                    isResuming ? L10n.t("Продолжить", "Continue") : L10n.t("Смотреть", "Watch"),
-                                    systemImage: "play.fill"
-                                )
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
-                            }
-                            .shelfGlassButton(prominent: true)
-                            .tint(ShelfStyle.accent)
-                            .foregroundStyle(ShelfStyle.background)
-                        }
-
+                HStack(spacing: 12) {
+                    if let episode = primaryEpisode(for: anime) {
+                        let isResuming = (library.progressFor(episode)?.seconds ?? 0) > 0
+                            && library.progressFor(episode)?.completed != true
                         Button {
-                            ShelfHaptics.success()
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
-                                if library.isSubscribed(anime.id) {
-                                    library.unsubscribe(anime.id)
-                                    downloads.cancelAutomatic(animeID: anime.id)
-                                } else {
-                                    library.subscribe(anime)
-                                    Task { await downloads.reconcile() }
-                                }
-                            }
+                            ShelfHaptics.impact(.medium)
+                            selection = PlaybackSelection(anime: anime, episode: episode)
                         } label: {
                             Label(
-                                library.isSubscribed(anime.id) ? L10n.t("На полке", "On Shelf") : L10n.t("На полку", "Add to Shelf"),
-                                systemImage: library.isSubscribed(anime.id) ? "checkmark" : "plus"
+                                isResuming ? L10n.t("Продолжить", "Continue") : L10n.t("Смотреть", "Watch"),
+                                systemImage: "play.fill"
                             )
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
                         }
-                        .shelfGlassButton()
-                        .tint(library.isSubscribed(anime.id) ? ShelfStyle.accent : .white)
+                        .shelfSurfaceButton(prominent: true)
+                        .tint(ShelfStyle.accent)
+                        .foregroundStyle(ShelfStyle.background)
                     }
+
+                    Button {
+                        ShelfHaptics.success()
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
+                            if library.isSubscribed(anime.id) {
+                                library.unsubscribe(anime.id)
+                                downloads.cancelAutomatic(animeID: anime.id)
+                            } else {
+                                library.subscribe(anime)
+                                Task { await downloads.reconcile() }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            library.isSubscribed(anime.id) ? L10n.t("На полке", "On Shelf") : L10n.t("На полку", "Add to Shelf"),
+                            systemImage: library.isSubscribed(anime.id) ? "checkmark" : "plus"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                    }
+                    .shelfSurfaceButton()
+                    .tint(library.isSubscribed(anime.id) ? ShelfStyle.accent : .white)
                 }
 
                 Text(L10n.t(
@@ -303,7 +299,7 @@ struct DetailView: View {
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
-                                    .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
+                                    .shelfPillSurface(tint: ShelfStyle.accent)
                             }
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
@@ -311,7 +307,7 @@ struct DetailView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 11)
-                        .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .shelfCardSurface(cornerRadius: 15)
                     }
                     .buttonStyle(.plain)
 
@@ -326,7 +322,7 @@ struct DetailView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(isProtected ? ShelfStyle.accent : .white.opacity(0.85))
                                 .frame(width: 44, height: 44)
-                                .shelfGlass(isProtected ? .tinted(ShelfStyle.accent) : .regular, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                                .shelfCardSurface(cornerRadius: 15, tint: isProtected ? ShelfStyle.accent : nil)
                         }
                         .buttonStyle(.plain)
                         .help(isProtected
@@ -363,7 +359,7 @@ struct DetailView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .shelfGlass(.clear, in: Capsule())
+                .shelfPillSurface()
             } else if let dubsError, anime.availableDubs.count <= 1, anime.shikimori?.id != nil {
                 Button {
                     ShelfHaptics.impact(.light)
@@ -379,7 +375,7 @@ struct DetailView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .shelfGlass(.clear, in: Capsule())
+                    .shelfPillSurface()
                 }
                 .buttonStyle(.plain)
                 .help(dubsError)

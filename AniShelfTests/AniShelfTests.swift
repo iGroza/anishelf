@@ -2064,6 +2064,119 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(merged.bookmarks.first?.thumbnailData, sampleJPEG)
     }
 
+    // MARK: - BRAIN-NOTE-39: AniZip Null Title Resilience
+
+    func testParseAniZipSurvivesNullTitlesInUpcomingEpisodesAndEnrichesKodikDub() throws {
+        // Real-world One Piece payload shape: upcoming episodes 1181-1184 have {"en": null}
+        let json = """
+        {
+          "episodeCount": 1265,
+          "episodes": {
+            "299": {
+              "title": {
+                "ru": "Мечи скрестились! Зоро против Каку, неистовая дуэль",
+                "en": "Fierce Sword Attacks! Zoro vs. Kaku, Powerful Sword Fighting Showdown",
+                "ja": "白刃の猛襲!"
+              },
+              "runtime": 24
+            },
+            "1181": {
+              "title": {
+                "en": null
+              },
+              "runtime": null
+            },
+            "1182": {
+              "title": {
+                "en": null,
+                "ru": null
+              },
+              "length": "24"
+            }
+          }
+        }
+        """
+        let meta = EpisodeMetadataService.parseAniZip(data: Data(json.utf8))
+        XCTAssertEqual(meta.episodeCount, 1265)
+        XCTAssertEqual(meta.episodes[299]?.title, "Мечи скрестились! Зоро против Каку, неистовая дуэль")
+        XCTAssertEqual(meta.episodes[299]?.durationSeconds, 24 * 60)
+        XCTAssertNil(meta.episodes[1181])
+        XCTAssertEqual(meta.episodes[1182]?.durationSeconds, 24 * 60)
+
+        // Verify EN locale picks English title cleanly
+        let prevLang = L10n.currentLanguage
+        L10n.currentLanguage = .en
+        defer { L10n.currentLanguage = prevLang }
+        let metaEN = EpisodeMetadataService.parseAniZip(data: Data(json.utf8))
+        XCTAssertEqual(metaEN.episodes[299]?.title, "Fierce Sword Attacks! Zoro vs. Kaku, Powerful Sword Fighting Showdown")
+
+        // Verify MetadataMerger populates Kodik dub episodes lacking names
+        L10n.currentLanguage = .ru
+        var kodikEp299 = makeEpisode(id: "kodik-21-739-299", ordinal: 299)
+        kodikEp299.name = nil
+        kodikEp299.duration = nil
+        let kodikDub = DubTrack(id: "kodik-739", title: "Animedia", source: "Kodik", episodes: [kodikEp299])
+        var anime = makeAnime(id: 10290, episodes: [])
+        anime.dubs = [kodikDub]
+        let enriched = MetadataMerger.enrich(anime: anime, external: meta)
+        let enrichedEp = enriched.dubs?.first?.episodes.first
+        XCTAssertEqual(enrichedEp?.name, "Мечи скрестились! Зоро против Каку, неистовая дуэль")
+        XCTAssertEqual(enrichedEp?.duration, 24 * 60)
+    }
+
+    func testPrepareIncompleteDownloadsForRestartRequeuesInAscendingOrderAndPreservesCompleted() {
+        let ep1 = makeEpisode(id: "dl-1", ordinal: 1)
+        let ep2 = makeEpisode(id: "dl-2", ordinal: 2)
+        let ep3 = makeEpisode(id: "dl-3", ordinal: 3)
+        let ep4 = makeEpisode(id: "dl-4", ordinal: 4)
+        let ep5 = makeEpisode(id: "dl-5", ordinal: 5)
+        let anime = makeAnime(id: 9400, episodes: [ep1, ep2, ep3, ep4, ep5])
+
+        let completedRec = DownloadRecord(
+            id: ep1.id, anime: anime, episode: ep1, status: .completed, progress: 1,
+            localPath: "Library/com.apple.UserManagedAssets.Demo/ep1.movpkg", automatic: false
+        )
+        let failedHighRec = DownloadRecord(
+            id: ep4.id, anime: anime, episode: ep4, status: .failed, progress: 0.4,
+            error: "Network lost", automatic: false
+        )
+        let interruptedLowRec = DownloadRecord(
+            id: ep2.id, anime: anime, episode: ep2, status: .downloading, progress: 0.65,
+            automatic: true, attemptID: "dead-attempt", pendingPath: "Library/Caches/temp-ep2.movpkg"
+        )
+        let liveDownloadingRec = DownloadRecord(
+            id: ep3.id, anime: anime, episode: ep3, status: .downloading, progress: 0.5,
+            automatic: false, attemptID: "live-attempt"
+        )
+        let exhaustedFailedRec = DownloadRecord(
+            id: ep5.id, anime: anime, episode: ep5, status: .failed, progress: 0,
+            error: "HTTP 404", automatic: false
+        )
+
+        let plan = DownloadManager.prepareIncompleteForRestart(
+            records: [completedRec, failedHighRec, interruptedLowRec, liveDownloadingRec, exhaustedFailedRec],
+            activeAttemptIDs: ["live-attempt"],
+            sessionRetryCounts: [ep5.id: 3],
+            maxAutoRetries: 3,
+            includeFailed: true
+        )
+
+        // Ascending ordinal order: ep2 (ordinal 2) before ep4 (ordinal 4)
+        XCTAssertEqual(plan.restartedIDs, [ep2.id, ep4.id])
+        XCTAssertEqual(plan.pendingPathsToDelete, ["Library/Caches/temp-ep2.movpkg"])
+
+        let byID = Dictionary(uniqueKeysWithValues: plan.updatedRecords.map { ($0.id, $0) })
+        XCTAssertEqual(byID[ep1.id]?.status, .completed)
+        XCTAssertEqual(byID[ep1.id]?.localPath, "Library/com.apple.UserManagedAssets.Demo/ep1.movpkg")
+        XCTAssertEqual(byID[ep2.id]?.status, .queued)
+        XCTAssertNil(byID[ep2.id]?.pendingPath)
+        XCTAssertNil(byID[ep2.id]?.attemptID)
+        XCTAssertEqual(byID[ep3.id]?.status, .downloading, "Live downloading task must stay downloading")
+        XCTAssertEqual(byID[ep4.id]?.status, .queued)
+        XCTAssertNil(byID[ep4.id]?.error)
+        XCTAssertEqual(byID[ep5.id]?.status, .failed, "Retry-capped failed item must not loop infinitely")
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

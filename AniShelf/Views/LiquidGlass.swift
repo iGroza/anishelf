@@ -197,6 +197,38 @@ extension View {
         modifier(ShelfGlassButtonModifier(prominent: prominent))
     }
 
+    /// Lightweight zero-blur card surface for content inside ScrollViews/Lists (locked 120fps).
+    func shelfCardSurface(cornerRadius: CGFloat = 16, tint: Color? = nil) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return self
+            .background(tint?.opacity(0.18) ?? Color.white.opacity(0.07), in: shape)
+            .overlay(shape.strokeBorder(tint?.opacity(0.38) ?? Color.white.opacity(0.12), lineWidth: 0.5))
+    }
+
+    /// Lightweight zero-blur pill surface for badges/chips inside ScrollViews/Lists.
+    func shelfPillSurface(tint: Color? = nil) -> some View {
+        self
+            .background(tint?.opacity(0.24) ?? Color.white.opacity(0.08), in: Capsule())
+            .overlay(Capsule().strokeBorder(tint?.opacity(0.45) ?? Color.white.opacity(0.14), lineWidth: 0.5))
+    }
+
+    /// Lightweight zero-blur circular surface for icon buttons inside ScrollViews/Lists.
+    func shelfCircleSurface(tint: Color? = nil) -> some View {
+        self
+            .background(tint?.opacity(0.24) ?? Color.white.opacity(0.08), in: Circle())
+            .overlay(Circle().strokeBorder(tint?.opacity(0.45) ?? Color.white.opacity(0.14), lineWidth: 0.5))
+    }
+
+    /// Lightweight native button style for scrollable content (avoids .glassEffect Metal passes during scroll).
+    @ViewBuilder
+    func shelfSurfaceButton(prominent: Bool = false) -> some View {
+        if prominent {
+            self.buttonStyle(.borderedProminent)
+        } else {
+            self.buttonStyle(.bordered)
+        }
+    }
+
     @ViewBuilder
     func shelfBackgroundExtension() -> some View {
         if #available(iOS 26.0, macOS 26.0, *) {

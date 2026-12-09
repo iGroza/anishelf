@@ -217,6 +217,20 @@ struct DownloadsView: View {
                 }
             }
 
+            if downloads.hasIncompleteDownloads {
+                Button {
+                    ShelfHaptics.impact(.medium)
+                    downloads.restartAllIncomplete()
+                } label: {
+                    Label(L10n.t("Перезапустить незавершённые", "Restart Incomplete"), systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .shelfSurfaceButton(prominent: true)
+                .tint(ShelfStyle.accent)
+                .foregroundStyle(ShelfStyle.background)
+            }
+
             if !downloads.records.isEmpty {
                 Button(role: .destructive) {
                     confirmDeleteAll = true
@@ -225,7 +239,7 @@ struct DownloadsView: View {
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
-                .shelfGlassButton()
+                .shelfSurfaceButton()
                 .tint(.orange)
             }
             if let notice = protectedKeptNotice {
@@ -235,39 +249,37 @@ struct DownloadsView: View {
             }
         }
         .padding(16)
-        .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .shelfCardSurface(cornerRadius: 20)
     }
 
     private var summaryPills: some View {
         let counts = summaryCounts
-        return ShelfGlassContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                if counts.active > 0 {
-                    Label(L10n.t("В работе: \(counts.active)", "Active: \(counts.active)"), systemImage: "arrow.down.circle")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .shelfGlass(.tinted(ShelfStyle.accentSecondary), in: Capsule())
-                }
-                if counts.completed > 0 {
-                    Label(L10n.t("Готово: \(counts.completed)", "Ready: \(counts.completed)"), systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
-                }
-                if counts.failed > 0 {
-                    Label(L10n.t("Ошибок: \(counts.failed)", "Failed: \(counts.failed)"), systemImage: "exclamationmark.circle")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .shelfGlass(.tinted(.orange), in: Capsule())
-                }
-                Spacer(minLength: 0)
+        return HStack(spacing: 8) {
+            if counts.active > 0 {
+                Label(L10n.t("В работе: \(counts.active)", "Active: \(counts.active)"), systemImage: "arrow.down.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .shelfPillSurface(tint: ShelfStyle.accentSecondary)
             }
+            if counts.completed > 0 {
+                Label(L10n.t("Готово: \(counts.completed)", "Ready: \(counts.completed)"), systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .shelfPillSurface(tint: ShelfStyle.accent)
+            }
+            if counts.failed > 0 {
+                Label(L10n.t("Ошибок: \(counts.failed)", "Failed: \(counts.failed)"), systemImage: "exclamationmark.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .shelfPillSurface(tint: .orange)
+            }
+            Spacer(minLength: 0)
         }
     }
 
@@ -301,7 +313,7 @@ struct DownloadsView: View {
                         .lineLimit(2)
 
                     HStack(spacing: 8) {
-                        if record.status == .completed && downloads.localURL(episodeID: record.id) != nil {
+                        if downloads.isDownloadedLocally(episodeID: record.id) {
                             Image(systemName: "arrow.down.circle.fill")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(ShelfStyle.accent)
@@ -337,7 +349,7 @@ struct DownloadsView: View {
                 Spacer()
 
                 if record.status == .completed {
-                    if downloads.localURL(episodeID: record.id) != nil {
+                    if downloads.isDownloadedLocally(episodeID: record.id) {
                         Button {
                             ShelfHaptics.impact(.light)
                             selection = PlaybackSelection(anime: record.anime, episode: record.episode)
@@ -345,7 +357,7 @@ struct DownloadsView: View {
                             Image(systemName: "play.fill")
                                 .frame(width: 34, height: 34)
                         }
-                        .shelfGlassButton(prominent: true)
+                        .shelfSurfaceButton(prominent: true)
                         .tint(ShelfStyle.accent)
                         .foregroundStyle(ShelfStyle.background)
                         .accessibilityLabel("Смотреть \(record.episode.title)")
@@ -355,7 +367,7 @@ struct DownloadsView: View {
                             downloads.retry(record)
                         }
                         .font(.caption)
-                        .shelfGlassButton()
+                        .shelfSurfaceButton()
                     }
                 } else if record.status == .failed {
                     Button {
@@ -365,7 +377,7 @@ struct DownloadsView: View {
                         Image(systemName: "arrow.clockwise")
                             .frame(width: 34, height: 34)
                     }
-                    .shelfGlassButton()
+                    .shelfSurfaceButton()
                     .accessibilityLabel("Повторить загрузку")
                 }
             }

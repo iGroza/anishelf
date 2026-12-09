@@ -20,7 +20,7 @@ struct SettingsView: View {
                         .font(.title2)
                         .foregroundStyle(.white)
                         .frame(width: 52, height: 52)
-                        .shelfGlass(.tinted(ShelfStyle.accent), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .shelfCardSurface(cornerRadius: 15, tint: ShelfStyle.accent)
                     VStack(alignment: .leading, spacing: 4) {
                         Text("AniShelf").font(.title2.bold())
                         Text(L10n.t("Личная библиотека аниме для iOS и macOS", "Personal anime library for iOS & macOS"))
@@ -70,7 +70,6 @@ struct SettingsView: View {
                                                             lineWidth: isSelected ? 2.5 : 1
                                                         )
                                                 )
-                                                .shadow(color: theme.color.opacity(isSelected ? 0.55 : 0.2), radius: isSelected ? 6 : 2)
                                             if isSelected {
                                                 Image(systemName: "checkmark")
                                                     .font(.caption.weight(.bold))
@@ -116,10 +115,7 @@ struct SettingsView: View {
                         .foregroundStyle(.white.opacity(0.9))
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
-                        .shelfGlass(
-                            icloud.status.isAvailable ? .tinted(ShelfStyle.accent) : .clear,
-                            in: Capsule()
-                        )
+                        .shelfPillSurface(tint: icloud.status.isAvailable ? ShelfStyle.accent : nil)
                 }
                 if icloud.status.isAvailable {
                     LabeledContent(
@@ -161,10 +157,7 @@ struct SettingsView: View {
                         .foregroundStyle(.white.opacity(0.9))
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
-                        .shelfGlass(
-                            notificationStatusActive ? .tinted(ShelfStyle.accent) : .clear,
-                            in: Capsule()
-                        )
+                        .shelfPillSurface(tint: notificationStatusActive ? ShelfStyle.accent : nil)
                 }
 
                 Toggle(L10n.t("Новые серии", "New Episodes"), isOn: $library.preferences.notifyNewEpisodes)
