@@ -1843,6 +1843,40 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(empty.breakdownText, "")
     }
 
+    // MARK: - BRAIN-NOTE-36: Buffering & Stall Auto-Recovery State Machine
+
+    func testBufferingRecoveryMachineUserPauseNudgeReloadBackoffAndReset() {
+        var machine = BufferingRecoveryMachine(maxReloadAttempts: 3)
+
+        // 1. User pause suppresses auto-resume & stall recovery ticks
+        machine.setUserPaused(true)
+        XCTAssertEqual(machine.onLikelyToKeepUp(playerRate: 0), .none)
+        XCTAssertEqual(machine.onStallTick(deltaSeconds: 15), .none)
+
+        // 2. Unpaused: likelyToKeepUp while rate == 0 resumes immediately
+        machine.setUserPaused(false)
+        XCTAssertEqual(machine.onLikelyToKeepUp(playerRate: 0), .resumeImmediately)
+        XCTAssertEqual(machine.onLikelyToKeepUp(playerRate: 1), .none)
+
+        // 3. Stall progression: < 5.5s none -> >= 5.5s gentleNudge -> >= 12s reloadItem(1, backoff 1s)
+        XCTAssertEqual(machine.onStallTick(deltaSeconds: 4.0), .none)
+        XCTAssertEqual(machine.onStallTick(deltaSeconds: 2.0), .gentleNudge)
+        XCTAssertEqual(machine.onStallTick(deltaSeconds: 2.0), .none) // already nudged
+        XCTAssertEqual(machine.onStallTick(deltaSeconds: 4.5), .reloadItem(attempt: 1, backoffSeconds: 1.0))
+
+        // 4. Subsequent stalls escalate with exponential backoff up to cap (3), then giveUp
+        XCTAssertEqual(machine.onStallTick(deltaSeconds: 12.0), .reloadItem(attempt: 2, backoffSeconds: 2.0))
+        XCTAssertEqual(machine.onStallTick(deltaSeconds: 12.0), .reloadItem(attempt: 3, backoffSeconds: 4.0))
+        XCTAssertEqual(machine.onStallTick(deltaSeconds: 12.0), .giveUp)
+
+        // 5. Healthy playback advancing > 5s resets reload counter
+        machine.onPlaybackAdvanced(deltaSeconds: 3.0)
+        XCTAssertEqual(machine.reloadAttempts, 3)
+        machine.onPlaybackAdvanced(deltaSeconds: 2.5)
+        XCTAssertEqual(machine.reloadAttempts, 0)
+        XCTAssertEqual(machine.onStallTick(deltaSeconds: 12.0), .reloadItem(attempt: 1, backoffSeconds: 1.0))
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

@@ -84,6 +84,7 @@ final class PlaybackController: NSObject, ObservableObject {
     private var failedToEndObserver: NSObjectProtocol?
     private var audioInterruptionObserver: NSObjectProtocol?
     private var itemStatusObservation: NSKeyValueObservation?
+    private var likelyToKeepUpObservation: NSKeyValueObservation?
     private var rateObservation: NSKeyValueObservation?
     private var lastSaved = Date.distantPast
     private var generation = UUID()
@@ -105,6 +106,7 @@ final class PlaybackController: NSObject, ObservableObject {
     private var wasPlayingBeforeLongPress = false
     private var wasPlayingBeforeInterruption = false
     private var recoveryGuard = PlaybackRecoveryGuard(maxAttempts: 3)
+    private var bufferingMachine = BufferingRecoveryMachine(maxReloadAttempts: 3)
     private var skipPillMachine = SkipPillStateMachine(countdownDuration: 3.5)
     private var lastObserverWallClock: Date?
     private var sourceOpening: SkipInterval?
@@ -460,8 +462,11 @@ final class PlaybackController: NSObject, ObservableObject {
         previousObservedTime = nil
         if !isRecovery {
             recoveryGuard.resetForNewEpisode()
+            bufferingMachine.reset()
             sourceOpening = episode.opening
             sourceEnding = episode.ending
+        } else {
+            bufferingMachine.setUserPaused(false)
         }
         generation = UUID()
         let token = generation
@@ -512,6 +517,7 @@ final class PlaybackController: NSObject, ObservableObject {
 
     private func beginPlayback(url: URL, position: Double?, token: UUID) {
         let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 15
         player.replaceCurrentItem(with: item)
 
         let saved = LibraryStore.shared.progressFor(episode)
@@ -541,6 +547,17 @@ final class PlaybackController: NSObject, ObservableObject {
             }
         }
 
+        likelyToKeepUpObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self, token == self.generation, item.isPlaybackLikelyToKeepUp else { return }
+                if self.bufferingMachine.onLikelyToKeepUp(playerRate: self.player.rate) == .resumeImmediately {
+                    self.isStalled = false
+                    self.stallWatchdogTask?.cancel()
+                    self.player.playImmediately(atRate: self.rate)
+                }
+            }
+        }
+
         rateObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
             Task { @MainActor in
                 guard let self, token == self.generation else { return }
@@ -554,6 +571,10 @@ final class PlaybackController: NSObject, ObservableObject {
                     self.stallWatchdogTask?.cancel()
                     self.recoveryGuard.markPlaybackHealthy()
                     self.scheduleControlsAutoHide()
+                } else if player.timeControlStatus == .waitingToPlayAtSpecifiedRate && !self.bufferingMachine.isUserPaused {
+                    self.isStalled = true
+                    self.startStallWatchdog(token: token)
+                    self.autoHideControlsTask?.cancel()
                 } else {
                     self.autoHideControlsTask?.cancel()
                 }
@@ -607,14 +628,9 @@ final class PlaybackController: NSObject, ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, token == self.generation else { return }
+                guard let self, token == self.generation, !self.bufferingMachine.isUserPaused else { return }
                 self.isStalled = true
-                self.stallWatchdogTask?.cancel()
-                self.stallWatchdogTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(6))
-                    guard let self, !Task.isCancelled, token == self.generation, self.isStalled else { return }
-                    self.attemptAutomaticRecovery(reason: "Поток остановился")
-                }
+                self.startStallWatchdog(token: token)
             }
         }
 
@@ -674,11 +690,53 @@ final class PlaybackController: NSObject, ObservableObject {
         scheduleControlsAutoHide()
     }
 
+    private func startStallWatchdog(token: UUID) {
+        guard stallWatchdogTask == nil || stallWatchdogTask?.isCancelled == true else { return }
+        stallWatchdogTask = Task { @MainActor [weak self] in
+            defer { self?.stallWatchdogTask = nil }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled, token == self.generation, self.isStalled else { return }
+                let action = self.bufferingMachine.onStallTick(deltaSeconds: 1.0)
+                switch action {
+                case .none, .resumeImmediately:
+                    break
+                case .gentleNudge:
+                    let current = self.player.currentTime()
+                    if current.isValid && current.seconds.isFinite {
+                        self.player.seek(to: current, toleranceBefore: .zero, toleranceAfter: .positiveInfinity) { [weak self] _ in
+                            Task { @MainActor in
+                                guard let self, token == self.generation, !self.bufferingMachine.isUserPaused else { return }
+                                self.player.playImmediately(atRate: self.rate)
+                            }
+                        }
+                    } else {
+                        self.player.playImmediately(atRate: self.rate)
+                    }
+                case .reloadItem(_, let backoff):
+                    try? await Task.sleep(for: .seconds(backoff))
+                    guard !Task.isCancelled, token == self.generation, !self.bufferingMachine.isUserPaused else { return }
+                    let pos = self.player.currentTime().seconds
+                    let resumeAt = (pos.isFinite && pos > 0) ? pos : self.time
+                    self.start(at: resumeAt, isRecovery: true)
+                    return
+                case .giveUp:
+                    self.isStalled = false
+                    self.error = L10n.t("Поток остановился. Нажмите «Перезагрузить».", "Stream stalled. Tap Reload to try again.")
+                    return
+                }
+            }
+        }
+    }
+
     func applyObservedTime(_ seconds: Double, tickDelta: Double = 0.1, token: UUID? = nil) {
         guard seconds.isFinite else { return }
         // Ignore stale AVPlayer periodic ticks while a seek is in flight so the scrubber never snaps back.
         if isSeeking || pendingSeekTarget != nil { return }
         let clamped = max(0, seconds)
+        if isPlaying && abs(clamped - time) > 0.01 {
+            bufferingMachine.onPlaybackAdvanced(deltaSeconds: tickDelta)
+        }
         time = clamped
         if !isScrubbingTimeline {
             scrubPreviewTime = clamped
@@ -960,9 +1018,13 @@ final class PlaybackController: NSObject, ObservableObject {
 
     func togglePlayPause() {
         if player.timeControlStatus == .playing {
+            bufferingMachine.setUserPaused(true)
+            isStalled = false
+            stallWatchdogTask?.cancel()
             player.pause()
             save()
         } else {
+            bufferingMachine.setUserPaused(false)
             player.playImmediately(atRate: rate)
             scheduleControlsAutoHide()
         }
@@ -1154,6 +1216,7 @@ final class PlaybackController: NSObject, ObservableObject {
             self.audioInterruptionObserver = nil
         }
         itemStatusObservation = nil
+        likelyToKeepUpObservation = nil
         rateObservation = nil
     }
 
@@ -1529,30 +1592,17 @@ struct PlayerView: View {
                             .padding(.trailing, 34)
                     }
                 }
-                .offset(y: playback.controlsVisible ? -84 : 0)
-                .zIndex(20)
+                .offset(y: playback.controlsVisible ? -88 : 0)
+                .zIndex(25)
                 .allowsHitTesting(false)
                 .animation(.spring(response: 0.24, dampingFraction: 0.85), value: playback.controlsVisible)
                 .transition(.scale(scale: 0.88).combined(with: .opacity))
             }
 
-            // Seek / action feedback HUD (rendered above center transport controls so it never collides).
-            if let feedback = playback.seekFeedback, playback.longPressScrub == nil {
-                Text(feedback)
-                    .font(.headline.monospacedDigit())
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .shelfGlass(.regular, in: Capsule())
-                    .offset(y: playback.controlsVisible ? -84 : 0)
-                    .zIndex(21)
-                    .allowsHitTesting(false)
-                    .animation(.spring(response: 0.24, dampingFraction: 0.85), value: playback.controlsVisible)
-                    .transition(.scale(scale: 0.92).combined(with: .opacity))
-            }
-
-            // Long-press speed HUD (top center).
-            if let scrub = playback.longPressScrub {
-                VStack {
+            // Unified non-overlapping top HUD corridor (below topBar, well above center transport).
+            // Only one transient banner is displayed at a time so toasts never stack or collide with controls.
+            VStack {
+                if let scrub = playback.longPressScrub {
                     VStack(spacing: 4) {
                         HStack(spacing: 6) {
                             Image(systemName: scrub.direction == .right ? "forward.fill" : "backward.fill")
@@ -1567,13 +1617,27 @@ struct PlayerView: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
                     .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
-                    .padding(.top, 16)
-                    Spacer()
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                } else if let feedback = playback.seekFeedback {
+                    Text(feedback)
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 9)
+                        .shelfGlass(.regular, in: Capsule())
+                        .transition(.scale(scale: 0.92).combined(with: .opacity))
+                } else if playback.isResolvingStream {
+                    ProgressView()
+                        .tint(.white)
+                        .padding(14)
+                        .shelfGlass(.regular, in: Circle())
+                        .transition(.opacity)
                 }
-                .zIndex(22)
-                .allowsHitTesting(false)
-                .transition(.move(edge: .top).combined(with: .opacity))
+                Spacer()
             }
+            .padding(.top, topHudCorridorOffset)
+            .zIndex(30)
+            .allowsHitTesting(false)
+            .animation(.spring(response: 0.24, dampingFraction: 0.85), value: playback.controlsVisible)
 
             // Native Liquid Glass skip pill with animated left-to-right progress fill & inline cancel (xmark).
             if let kind = playback.skipPillPhase.kind {
@@ -1625,40 +1689,38 @@ struct PlayerView: View {
                             }
                         }
                         .padding(.trailing, 16)
-                        .padding(.bottom, playback.controlsVisible ? 124 : 28)
+                        .padding(.bottom, playback.controlsVisible ? 132 : 28)
                     }
                 }
+                .zIndex(28)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
-            // Stalled stream HUD with manual reload option.
-            if playback.isStalled && !playback.isResolvingStream && playback.error == nil {
+            // Subtle buffering spinner with optional reload action in the top HUD corridor (never blocks controls).
+            if playback.isStalled && !playback.isResolvingStream && playback.error == nil && playback.seekFeedback == nil && playback.longPressScrub == nil {
                 VStack {
                     HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
-                        Text("Буферизация…")
-                            .font(.caption.weight(.semibold))
-                        Button("Перезагрузить") {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Button {
                             playback.forceReloadStream()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(ShelfStyle.accent)
                         }
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(ShelfStyle.accent)
                         .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.t("Перезагрузить поток", "Reload Stream"))
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
                     .shelfGlass(.regular, in: Capsule())
-                    .padding(.top, playback.controlsVisible ? 64 : 18)
+                    .padding(.top, topHudCorridorOffset)
                     Spacer()
                 }
-            }
-
-            // Resolving tokenized stream HUD (Kodik).
-            if playback.isResolvingStream {
-                ProgressView("Загружаем поток…")
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 14)
-                    .shelfGlass(.regular, in: Capsule())
+                .zIndex(29)
+                .transition(.opacity)
             }
 
             // Error overlay card.
@@ -1853,6 +1915,13 @@ struct PlayerView: View {
         #else
         return false
         #endif
+    }
+
+    private var topHudCorridorOffset: CGFloat {
+        if playback.controlsVisible {
+            return isPortraitCompactTopBar ? 136 : 78
+        }
+        return 20
     }
 
     private var offlineBadge: some View {

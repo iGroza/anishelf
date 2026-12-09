@@ -333,3 +333,81 @@ struct SkipPillStateMachine {
         return nil
     }
 }
+
+/// Pure, testable state machine for AVPlayer buffering & stall auto-recovery:
+/// distinguishes user-initiated pause from stalls, nudges at ~5.5s, reloads item at ~12s
+/// with capped exponential backoff, and resets retries once playback advances > 5s.
+struct BufferingRecoveryMachine: Equatable {
+    enum Action: Equatable {
+        case none
+        case resumeImmediately
+        case gentleNudge
+        case reloadItem(attempt: Int, backoffSeconds: Double)
+        case giveUp
+    }
+
+    let maxReloadAttempts: Int
+    private(set) var isUserPaused: Bool = false
+    private(set) var stalledElapsed: Double = 0
+    private(set) var didNudge: Bool = false
+    private(set) var reloadAttempts: Int = 0
+    private(set) var healthyProgressAccumulated: Double = 0
+
+    init(maxReloadAttempts: Int = 3) {
+        self.maxReloadAttempts = max(1, maxReloadAttempts)
+    }
+
+    mutating func setUserPaused(_ paused: Bool) {
+        isUserPaused = paused
+        if paused {
+            stalledElapsed = 0
+            didNudge = false
+        }
+    }
+
+    mutating func onLikelyToKeepUp(playerRate: Float) -> Action {
+        guard !isUserPaused, playerRate == 0 else { return .none }
+        stalledElapsed = 0
+        didNudge = false
+        return .resumeImmediately
+    }
+
+    mutating func onStallTick(deltaSeconds: Double) -> Action {
+        guard !isUserPaused, deltaSeconds.isFinite, deltaSeconds > 0 else { return .none }
+        stalledElapsed += deltaSeconds
+        if stalledElapsed >= 12.0 {
+            stalledElapsed = 0
+            didNudge = false
+            if reloadAttempts < maxReloadAttempts {
+                reloadAttempts += 1
+                let backoff = pow(2.0, Double(reloadAttempts - 1))
+                return .reloadItem(attempt: reloadAttempts, backoffSeconds: backoff)
+            }
+            return .giveUp
+        }
+        if !didNudge && stalledElapsed >= 5.5 {
+            didNudge = true
+            return .gentleNudge
+        }
+        return .none
+    }
+
+    mutating func onPlaybackAdvanced(deltaSeconds: Double) {
+        guard deltaSeconds.isFinite, deltaSeconds > 0 else { return }
+        stalledElapsed = 0
+        didNudge = false
+        healthyProgressAccumulated += deltaSeconds
+        if healthyProgressAccumulated > 5.0 {
+            reloadAttempts = 0
+            healthyProgressAccumulated = 0
+        }
+    }
+
+    mutating func reset() {
+        isUserPaused = false
+        stalledElapsed = 0
+        didNudge = false
+        reloadAttempts = 0
+        healthyProgressAccumulated = 0
+    }
+}

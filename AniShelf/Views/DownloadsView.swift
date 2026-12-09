@@ -301,12 +301,20 @@ struct DownloadsView: View {
                         .lineLimit(2)
 
                     HStack(spacing: 8) {
-                        Text(status(record))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.92))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3)
-                            .shelfGlass(pillVariant(for: record.status), in: Capsule())
+                        if record.status == .completed && downloads.localURL(episodeID: record.id) != nil {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ShelfStyle.accent)
+                                .help(L10n.t("Доступно без сети", "Available offline"))
+                                .accessibilityLabel(L10n.t("Скачано", "Downloaded"))
+                        } else {
+                            Text(status(record))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3)
+                                .shelfGlass(pillVariant(for: record.status), in: Capsule())
+                        }
 
                         let epBytes = downloads.sizeBytes(forEpisodeID: record.id)
                         if epBytes > 0 {

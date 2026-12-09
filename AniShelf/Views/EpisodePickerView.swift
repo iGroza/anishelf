@@ -479,24 +479,27 @@ struct EpisodePickerRow: View {
                             }
 
                             // Only show positive/active download states inline with episode metadata;
-                            // failed background downloads never make a streamable episode look broken.
+                            // completed downloads use a compact icon instead of verbose text.
                             if let record, record.status != .failed {
-                                HStack(spacing: 4) {
-                                    if record.status == .queued || record.status == .downloading {
+                                if record.status == .completed {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(ShelfStyle.accent)
+                                        .help(L10n.t("Доступно без сети", "Available offline"))
+                                        .accessibilityLabel(L10n.t("Скачано", "Downloaded"))
+                                } else {
+                                    HStack(spacing: 4) {
                                         ProgressView()
                                             .controlSize(.mini)
                                             .tint(.white)
+                                        Text(activeDownloadLabel(for: record))
                                     }
-                                    Text(activeDownloadLabel(for: record))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .shelfGlass(.clear, in: Capsule())
                                 }
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .shelfGlass(
-                                    record.status == .completed ? .tinted(ShelfStyle.accent) : .clear,
-                                    in: Capsule()
-                                )
                             }
                         }
                     }
