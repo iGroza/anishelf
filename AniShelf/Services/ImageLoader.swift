@@ -41,6 +41,27 @@ actor ImageLoader {
         config.timeoutIntervalForResource = 30
         config.httpAdditionalHeaders = ["User-Agent": "AniShelf/1.0 (personal Apple client)"]
         session = URLSession(configuration: config)
+
+        #if os(iOS)
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak memoryCache] _ in
+            memoryCache?.removeAllObjects()
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak memoryCache] _ in
+            memoryCache?.removeAllObjects()
+        }
+        #endif
+    }
+
+    func evictMemoryCache() {
+        memoryCache.removeAllObjects()
     }
 
     func cachedImage(for url: URL) -> PlatformImage? {

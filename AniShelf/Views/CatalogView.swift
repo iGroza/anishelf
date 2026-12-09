@@ -1,11 +1,19 @@
 import SwiftUI
 
 private enum CatalogSection: String, CaseIterable, Identifiable {
-    case all = "Все"
-    case ongoing = "Онгоинги"
-    case schedule = "Расписание"
+    case all
+    case ongoing
+    case schedule
 
     var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return L10n.t("Все", "All")
+        case .ongoing: return L10n.t("Онгоинги", "Ongoing")
+        case .schedule: return L10n.t("Расписание", "Schedule")
+        }
+    }
 
     var symbol: String {
         switch self {
@@ -110,13 +118,13 @@ struct CatalogView: View {
             VStack(alignment: .leading, spacing: 20) {
                 if search.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Каталог AniLiberty")
+                        Text(L10n.t("Каталог AniLiberty", "AniLiberty Catalog"))
                             .font(.caption.weight(.semibold))
                             .tracking(0.8)
                             .foregroundStyle(ShelfStyle.accent)
-                        Text("Новые релизы")
+                        Text(L10n.t("Новые релизы", "New Releases"))
                             .font(.title2.weight(.bold))
-                        Text("Смотри онлайн или сохраняй серии заранее.")
+                        Text(L10n.t("Смотри онлайн или сохраняй серии заранее.", "Stream online or download episodes ahead of time."))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -135,7 +143,7 @@ struct CatalogView: View {
         .shelfBackground()
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("AniShelf")
-        .searchable(text: $search, prompt: "Название аниме")
+        .searchable(text: $search, prompt: L10n.t("Название аниме", "Anime title"))
         .autocorrectionDisabled()
         #if os(macOS)
         .toolbar {
@@ -188,7 +196,7 @@ struct CatalogView: View {
                                 section = item
                             }
                         } label: {
-                            Label(item.rawValue, systemImage: item.symbol)
+                            Label(item.title, systemImage: item.symbol)
                                 .font(.subheadline.weight(isSelected ? .semibold : .medium))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)

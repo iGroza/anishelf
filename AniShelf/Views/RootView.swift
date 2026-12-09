@@ -10,10 +10,10 @@ enum ShelfTab: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .catalog: return "Каталог"
-        case .library: return "Моя полка"
-        case .downloads: return "Загрузки"
-        case .settings: return "Настройки"
+        case .catalog: return L10n.t("Каталог", "Catalog")
+        case .library: return L10n.t("Моя полка", "Shelf")
+        case .downloads: return L10n.t("Загрузки", "Downloads")
+        case .settings: return L10n.t("Настройки", "Settings")
         }
     }
 
@@ -98,7 +98,8 @@ struct RootView: View {
                 .accessibilityHidden(!isExpanded)
             }
         }
-        .tint(ShelfStyle.accent)
+        .tint(library.accentColor)
+        .environment(\.locale, library.preferences.language.locale)
         .preferredColorScheme(.dark)
         .task {
             await applyLaunchRouteIfPresent()
@@ -172,20 +173,20 @@ struct RootView: View {
                         DetailView(animeID: animeID)
                     }
             }
-            .tabItem { Label("Каталог", systemImage: "square.grid.2x2") }
+            .tabItem { Label(ShelfTab.catalog.title, systemImage: "square.grid.2x2") }
             .tag(ShelfTab.catalog)
 
             NavigationStack { LibraryView() }
-                .tabItem { Label("Моя полка", systemImage: "books.vertical") }
+                .tabItem { Label(ShelfTab.library.title, systemImage: "books.vertical") }
                 .tag(ShelfTab.library)
 
             NavigationStack { DownloadsView() }
-                .tabItem { Label("Загрузки", systemImage: "arrow.down.circle") }
+                .tabItem { Label(ShelfTab.downloads.title, systemImage: "arrow.down.circle") }
                 .badge(activeDownloadsCount)
                 .tag(ShelfTab.downloads)
 
             NavigationStack { SettingsView() }
-                .tabItem { Label("Настройки", systemImage: "slider.horizontal.3") }
+                .tabItem { Label(ShelfTab.settings.title, systemImage: "slider.horizontal.3") }
                 .tag(ShelfTab.settings)
         }
 
@@ -507,7 +508,7 @@ struct AnimeCard: View {
                 )
                 .overlay(alignment: .topLeading) {
                     if anime.isOngoing == true {
-                        Text("ОНГОИНГ")
+                        Text(L10n.t("ОНГОИНГ", "ONGOING"))
                             .font(.system(size: 9, weight: .heavy, design: .rounded))
                             .tracking(0.8)
                             .foregroundStyle(.white)
@@ -562,7 +563,7 @@ struct ShelfErrorView: View {
                 .font(.subheadline)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
-            Button("Попробовать снова", action: retry)
+            Button(L10n.t("Попробовать снова", "Try Again"), action: retry)
                 .shelfGlassButton()
         }
         .padding(24)

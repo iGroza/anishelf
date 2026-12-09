@@ -20,7 +20,7 @@ struct SkipTimingsEditorSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     zoneCard(
-                        title: "Опенинг (OP)",
+                        title: L10n.t("Опенинг (OP)", "Opening (OP)"),
                         sourceLabel: playback.resolvedTimings.openingSource.displayTitle,
                         tint: ShelfStyle.accent,
                         enabled: $openingEnabled,
@@ -29,7 +29,7 @@ struct SkipTimingsEditorSheet: View {
                     )
 
                     zoneCard(
-                        title: "Эндинг (ED)",
+                        title: L10n.t("Эндинг (ED)", "Ending (ED)"),
                         sourceLabel: playback.resolvedTimings.endingSource.displayTitle,
                         tint: .orange,
                         enabled: $endingEnabled,
@@ -43,7 +43,7 @@ struct SkipTimingsEditorSheet: View {
                             playback.clearManualSkipOverride()
                             loadCurrentValues()
                         } label: {
-                            Text("Сбросить")
+                            Text(L10n.t("Сбросить", "Reset"))
                                 .frame(maxWidth: .infinity)
                         }
                         .shelfGlassButton()
@@ -61,7 +61,7 @@ struct SkipTimingsEditorSheet: View {
                             )
                             onDismiss()
                         } label: {
-                            Text("Сохранить")
+                            Text(L10n.t("Сохранить", "Save"))
                                 .fontWeight(.semibold)
                                 .frame(maxWidth: .infinity)
                         }
@@ -73,13 +73,13 @@ struct SkipTimingsEditorSheet: View {
                 .padding(18)
             }
             .shelfBackground()
-            .navigationTitle("Тайминги OP / ED")
+            .navigationTitle(L10n.t("Тайминги OP / ED", "OP / ED Timings"))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Закрыть") { onDismiss() }
+                    Button(L10n.t("Закрыть", "Close")) { onDismiss() }
                 }
             }
             .onAppear { loadCurrentValues() }
@@ -121,7 +121,7 @@ struct SkipTimingsEditorSheet: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.headline)
-                    Text("Источник: \(sourceLabel)")
+                    Text(L10n.t("Источник: \(sourceLabel)", "Source: \(sourceLabel)"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -132,8 +132,8 @@ struct SkipTimingsEditorSheet: View {
             }
 
             if enabled.wrappedValue {
-                boundControl(label: "Начало", value: start, minVal: 0, maxVal: max(0, stop.wrappedValue - 5), tint: tint)
-                boundControl(label: "Конец", value: stop, minVal: min(maxDuration, start.wrappedValue + 5), maxVal: maxDuration, tint: tint)
+                boundControl(label: L10n.t("Начало", "Start"), value: start, minVal: 0, maxVal: max(0, stop.wrappedValue - 5), tint: tint)
+                boundControl(label: L10n.t("Конец", "End"), value: stop, minVal: min(maxDuration, start.wrappedValue + 5), maxVal: maxDuration, tint: tint)
             }
         }
         .padding(15)
@@ -160,7 +160,7 @@ struct SkipTimingsEditorSheet: View {
                 Text(formatSeconds(value.wrappedValue))
                     .font(.caption.monospacedDigit().weight(.bold))
                     .foregroundStyle(.white)
-                Button("Текущее") {
+                Button(L10n.t("Текущее", "Current")) {
                     let clamped = min(max(playback.time, minVal), maxVal)
                     value.wrappedValue = clamped
                 }

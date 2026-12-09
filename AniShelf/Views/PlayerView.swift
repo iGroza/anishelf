@@ -183,8 +183,10 @@ final class PlaybackController: NSObject, ObservableObject {
 
     func refreshVideoRendering() {
         #if os(iOS)
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
+        DispatchQueue.global(qos: .utility).async {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
         #endif
         if let layer = boundPlayerLayer, layer.player !== player {
             layer.player = player
@@ -193,6 +195,20 @@ final class PlaybackController: NSObject, ObservableObject {
         boundHostView?.setNeedsLayout()
         boundHostView?.layoutIfNeeded()
         #endif
+    }
+
+    func handleEnterBackground() {
+        save()
+        if !isPlaying && !isPiPActive {
+            autoHideControlsTask?.cancel()
+            feedbackTask?.cancel()
+            stallWatchdogTask?.cancel()
+            #if os(iOS)
+            DispatchQueue.global(qos: .utility).async {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+            #endif
+        }
     }
 
     func attachPictureInPicture(to playerLayer: AVPlayerLayer) {
@@ -1841,7 +1857,7 @@ struct PlayerView: View {
     }
 
     private var offlineBadge: some View {
-        Label("Офлайн", systemImage: "checkmark.circle.fill")
+        Label(L10n.t("Офлайн", "Offline"), systemImage: "checkmark.circle.fill")
             .font(.caption2.weight(.semibold))
             .foregroundStyle(ShelfStyle.accent)
             .lineLimit(1)
@@ -2163,7 +2179,7 @@ struct PlayerView: View {
                         ShelfHaptics.impact(.light)
                         showEpisodePicker = true
                     } label: {
-                        Label("Серии", systemImage: "list.bullet")
+                        Label(L10n.t("Серии", "Episodes"), systemImage: "list.bullet")
                             .font(.caption.weight(.semibold))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)

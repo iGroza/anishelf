@@ -40,6 +40,8 @@ struct AniShelfApp: App {
                             await LibraryStore.shared.refreshSubscriptions()
                         }
                     } else if newPhase == .background {
+                        PlaybackSession.shared.controller?.handleEnterBackground()
+                        Task { await ImageLoader.shared.evictMemoryCache() }
                         #if os(iOS)
                         BackgroundRefresh.schedule()
                         #endif
@@ -85,12 +87,23 @@ enum BackgroundRefresh {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
             Task { @MainActor in
                 schedule()
+                var didComplete = false
+                let finish: (Bool) -> Void = { success in
+                    guard !didComplete else { return }
+                    didComplete = true
+                    task.setTaskCompleted(success: success)
+                }
                 let work = Task { @MainActor in
                     await DownloadManager.shared.reconcile()
                     await LibraryStore.shared.refreshSubscriptions()
-                    task.setTaskCompleted(success: !Task.isCancelled && LibraryStore.shared.errorMessage == nil)
+                    finish(!Task.isCancelled && LibraryStore.shared.errorMessage == nil)
                 }
-                task.expirationHandler = { work.cancel() }
+                task.expirationHandler = {
+                    work.cancel()
+                    Task { @MainActor in
+                        finish(false)
+                    }
+                }
             }
         }
     }

@@ -2,9 +2,15 @@ import SwiftUI
 
 struct LibraryView: View {
     enum ShelfSection: String, CaseIterable, Identifiable {
-        case titles = "Мои тайтлы"
-        case schedule = "Расписание"
+        case titles
+        case schedule
         var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .titles: return L10n.t("Мои тайтлы", "My Shelf")
+            case .schedule: return L10n.t("Расписание", "Schedule")
+            }
+        }
     }
 
     @EnvironmentObject private var library: LibraryStore
@@ -71,9 +77,9 @@ struct LibraryView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 if !library.subscriptions.isEmpty {
-                    Picker("Раздел полки", selection: $section) {
+                    Picker(L10n.t("Раздел полки", "Shelf Section"), selection: $section) {
                         ForEach(ShelfSection.allCases) { item in
-                            Text(item.rawValue).tag(item)
+                            Text(item.title).tag(item)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -97,7 +103,7 @@ struct LibraryView: View {
             .padding(20)
         }
         .shelfBackground()
-        .navigationTitle("Моя полка")
+        .navigationTitle(L10n.t("Моя полка", "My Shelf"))
         .toolbar {
             #if os(iOS)
             ToolbarItem(placement: .topBarTrailing) { refreshButton }
@@ -116,7 +122,7 @@ struct LibraryView: View {
     private var titlesContent: some View {
         if !continued.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Продолжить просмотр")
+                Text(L10n.t("Продолжить просмотр", "Continue Watching"))
                     .font(.title3.bold())
                 ForEach(Array(continued.prefix(8))) { item in
                     continueRow(item)
@@ -125,7 +131,7 @@ struct LibraryView: View {
         }
 
         HStack(alignment: .center) {
-            Text("Мои тайтлы").font(.title3.bold())
+            Text(L10n.t("Мои тайтлы", "My Titles")).font(.title3.bold())
             Spacer()
             Text("\(library.subscriptions.count)")
                 .font(.caption.weight(.semibold).monospacedDigit())
@@ -137,9 +143,12 @@ struct LibraryView: View {
 
         if library.subscriptions.isEmpty {
             ContentUnavailableView(
-                "Полка ждёт тайтлов",
+                L10n.t("Полка ждёт тайтлов", "Your Shelf is Empty"),
                 systemImage: "books.vertical",
-                description: Text("Откройте аниме в каталоге и добавьте его на полку — следующие серии будут скачиваться автоматически.")
+                description: Text(L10n.t(
+                    "Откройте аниме в каталоге и добавьте его на полку — следующие серии будут скачиваться автоматически.",
+                    "Open an anime in the catalog and add it to your shelf — upcoming episodes will download automatically."
+                ))
             )
         } else {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 16)], spacing: 20) {
@@ -165,9 +174,12 @@ struct LibraryView: View {
     private var scheduleContent: some View {
         if groupedSchedule.isEmpty {
             ContentUnavailableView(
-                "Нет активных онгоингов",
+                L10n.t("Нет активных онгоингов", "No Active Ongoing Shows"),
                 systemImage: "calendar.badge.clock",
-                description: Text("Добавьте выходящие аниме на полку — здесь автоматически появится расписание и обратный отсчёт до новых серий.")
+                description: Text(L10n.t(
+                    "Добавьте выходящие аниме на полку — здесь автоматически появится расписание и обратный отсчёт до новых серий.",
+                    "Add ongoing anime to your shelf to see their airing schedule and episode countdowns here."
+                ))
             )
         } else {
             VStack(alignment: .leading, spacing: 20) {

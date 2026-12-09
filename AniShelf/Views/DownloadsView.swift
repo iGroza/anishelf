@@ -107,7 +107,7 @@ struct DownloadsView: View {
         }
         .scrollContentBackground(.hidden)
         .shelfBackground()
-        .navigationTitle("Загрузки")
+        .navigationTitle(L10n.t("Загрузки", "Downloads"))
         .onAppear { downloads.refreshStorageStats() }
         .playerPresentation(selection: $selection)
         .confirmationDialog(
@@ -157,7 +157,7 @@ struct DownloadsView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Загрузки на диске")
+                    Text(L10n.t("Загрузки на диске", "Downloaded"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(DownloadStorageCalculator.formatted(downloads.totalDownloadedBytes))
@@ -166,7 +166,7 @@ struct DownloadsView: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
-                    Text("Свободно")
+                    Text(L10n.t("Свободно", "Free Space"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(DownloadStorageCalculator.formatted(downloads.deviceFreeBytes))
@@ -179,7 +179,7 @@ struct DownloadsView: View {
                 Button(role: .destructive) {
                     confirmDeleteAll = true
                 } label: {
-                    Label("Удалить все загрузки", systemImage: "trash")
+                    Label(L10n.t("Удалить все загрузки", "Delete All Downloads"), systemImage: "trash")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
@@ -343,17 +343,19 @@ struct DownloadsView: View {
     }
 
     private func status(_ record: DownloadRecord) -> String {
-        let prefix = record.automatic ? "Автозагрузка · " : ""
+        let prefix = record.automatic ? L10n.t("Автозагрузка · ", "Auto · ") : ""
         switch record.status {
         case .queued:
             if downloads.resolvingEpisodeIDs.contains(record.id) {
-                return prefix + "Подготовка…"
+                return prefix + L10n.t("Подготовка…", "Preparing…")
             }
-            return prefix + "В очереди"
+            return prefix + L10n.t("В очереди", "Queued")
         case .downloading: return prefix + "\(Int(min(1, max(0, record.progress)) * 100))%"
         case .completed:
-            return downloads.localURL(episodeID: record.id) == nil ? "Файл удалён системой" : "Доступно без сети"
-        case .failed: return "Не удалось скачать"
+            return downloads.localURL(episodeID: record.id) == nil
+                ? L10n.t("Файл удалён системой", "Removed by system")
+                : L10n.t("Доступно без сети", "Available offline")
+        case .failed: return L10n.t("Не удалось скачать", "Download failed")
         }
     }
 }

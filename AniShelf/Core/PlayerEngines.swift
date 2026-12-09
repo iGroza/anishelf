@@ -184,8 +184,8 @@ enum SkipKind: String, Equatable, Hashable {
 
     var buttonTitle: String {
         switch self {
-        case .opening: return "Пропустить опенинг"
-        case .ending: return "Пропустить эндинг"
+        case .opening: return L10n.t("Пропустить опенинг", "Skip Opening")
+        case .ending: return L10n.t("Пропустить эндинг", "Skip Ending")
         }
     }
 }

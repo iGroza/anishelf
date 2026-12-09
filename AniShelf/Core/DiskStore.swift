@@ -1,6 +1,8 @@
 import Foundation
 
 enum DiskStore {
+    private static let ioQueue = DispatchQueue(label: "dev.igroza.AniShelf.diskstore", qos: .utility)
+
     static var directory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AniShelf", isDirectory: true)
@@ -44,5 +46,19 @@ enum DiskStore {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? mutable.setResourceValues(values)
+    }
+
+    static func writeAsync<T: Encodable & Sendable>(
+        _ value: T,
+        name: String,
+        onError: (@Sendable (Error) -> Void)? = nil
+    ) {
+        ioQueue.async {
+            do {
+                try write(value, name: name)
+            } catch {
+                onError?(error)
+            }
+        }
     }
 }

@@ -28,8 +28,8 @@ enum ShelfScheduleGroup: Hashable, Comparable {
 
     var title: String {
         switch self {
-        case .today: return "Сегодня"
-        case .tomorrow: return "Завтра"
+        case .today: return L10n.t("Сегодня", "Today")
+        case .tomorrow: return L10n.t("Завтра", "Tomorrow")
         case .weekday(let day): return ReleaseCountdownFormatter.fullWeekdayName(for: day)
         }
     }
@@ -46,18 +46,22 @@ struct ShelfReleaseEntry: Equatable {
 
 enum ReleaseCountdownFormatter {
     static let shortWeekdays = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+    static let shortWeekdaysEN = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     static let fullWeekdays = [
         "Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"
+    ]
+    static let fullWeekdaysEN = [
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"
     ]
 
     static func shortWeekdayName(for mondayBasedIndex: Int) -> String {
         guard (1...7).contains(mondayBasedIndex) else { return "" }
-        return shortWeekdays[mondayBasedIndex - 1]
+        return L10n.isEnglish ? shortWeekdaysEN[mondayBasedIndex - 1] : shortWeekdays[mondayBasedIndex - 1]
     }
 
     static func fullWeekdayName(for mondayBasedIndex: Int) -> String {
-        guard (1...7).contains(mondayBasedIndex) else { return "Скоро" }
-        return fullWeekdays[mondayBasedIndex - 1]
+        guard (1...7).contains(mondayBasedIndex) else { return L10n.t("Скоро", "Soon") }
+        return L10n.isEnglish ? fullWeekdaysEN[mondayBasedIndex - 1] : fullWeekdays[mondayBasedIndex - 1]
     }
 
     /// Converts Foundation `Calendar.component(.weekday)` (1 = Sun ... 7 = Sat) to Monday-based 1...7.
@@ -95,17 +99,18 @@ enum ReleaseCountdownFormatter {
             }
 
             let countdown = formatCountdown(seconds: diff)
+            let epShort = L10n.t("С.", "Ep.")
             let badgeText: String
             switch group {
             case .today:
-                badgeText = "С.\(airing.episode) · Сегодня \(timeStr)"
+                badgeText = "\(epShort)\(airing.episode) · \(L10n.t("Сегодня", "Today")) \(timeStr)"
             case .tomorrow:
-                badgeText = "С.\(airing.episode) · Завтра \(timeStr)"
+                badgeText = "\(epShort)\(airing.episode) · \(L10n.t("Завтра", "Tomorrow")) \(timeStr)"
             case .weekday:
-                badgeText = "С.\(airing.episode) · \(shortDay) · \(countdown)"
+                badgeText = "\(epShort)\(airing.episode) · \(shortDay) · \(countdown)"
             }
 
-            let detailLine = "Серия \(airing.episode) · \(countdown)"
+            let detailLine = "\(L10n.t("Серия", "Episode")) \(airing.episode) · \(countdown)"
             return ShelfReleaseEntry(
                 badgeText: badgeText,
                 detailLine: detailLine,
@@ -128,17 +133,26 @@ enum ReleaseCountdownFormatter {
             let detailLine: String
             if value == todayWeekday {
                 group = .today
-                badgeText = "Сегодня · новая серия"
-                detailLine = "Выходит сегодня (\(fullWeekdayName(for: value).lowercased()))"
+                badgeText = L10n.t("Сегодня · новая серия", "Today · new episode")
+                detailLine = L10n.t(
+                    "Выходит сегодня (\(fullWeekdayName(for: value).lowercased()))",
+                    "Airs today (\(fullWeekdayName(for: value)))"
+                )
             } else if value == tomorrowWeekday {
                 group = .tomorrow
-                badgeText = "Завтра · новая серия"
-                detailLine = "Выходит завтра (\(fullWeekdayName(for: value).lowercased()))"
+                badgeText = L10n.t("Завтра · новая серия", "Tomorrow · new episode")
+                detailLine = L10n.t(
+                    "Выходит завтра (\(fullWeekdayName(for: value).lowercased()))",
+                    "Airs tomorrow (\(fullWeekdayName(for: value)))"
+                )
             } else {
                 group = .weekday(value)
                 let shortDay = shortWeekdayName(for: value)
-                badgeText = "\(shortDay) · через \(daysUntil) дн."
-                detailLine = "Выходит: \(fullWeekdayName(for: value)) · через \(daysUntil) дн."
+                badgeText = L10n.t("\(shortDay) · через \(daysUntil) дн.", "\(shortDay) · in \(daysUntil)d")
+                detailLine = L10n.t(
+                    "Выходит: \(fullWeekdayName(for: value)) · через \(daysUntil) дн.",
+                    "Airs \(fullWeekdayName(for: value)) · in \(daysUntil)d"
+                )
             }
 
             return ShelfReleaseEntry(
@@ -166,28 +180,29 @@ enum ReleaseCountdownFormatter {
     }
 
     static func formatCountdown(seconds: TimeInterval) -> String {
-        guard seconds.isFinite else { return "скоро" }
+        guard seconds.isFinite else { return L10n.t("скоро", "soon") }
         if seconds <= 0 {
-            return "уже вышла"
+            return L10n.t("уже вышла", "out now")
         }
         let totalMinutes = Int(seconds / 60)
         if totalMinutes < 60 {
-            return "через \(max(1, totalMinutes)) мин."
+            let m = max(1, totalMinutes)
+            return L10n.t("через \(m) мин.", "in \(m)m")
         }
         let totalHours = totalMinutes / 60
         let remMinutes = totalMinutes % 60
         if totalHours < 24 {
             if remMinutes == 0 {
-                return "через \(totalHours) ч."
+                return L10n.t("через \(totalHours) ч.", "in \(totalHours)h")
             }
-            return "через \(totalHours) ч. \(remMinutes) мин."
+            return L10n.t("через \(totalHours) ч. \(remMinutes) мин.", "in \(totalHours)h \(remMinutes)m")
         }
         let days = totalHours / 24
         let remHours = totalHours % 24
         if remHours == 0 || days >= 3 {
-            return "через \(days) дн."
+            return L10n.t("через \(days) дн.", "in \(days)d")
         }
-        return "через \(days) дн. \(remHours) ч."
+        return L10n.t("через \(days) дн. \(remHours) ч.", "in \(days)d \(remHours)h")
     }
 }
 

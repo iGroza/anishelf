@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SwiftUI
 
 @MainActor
 final class LibraryStore: ObservableObject {
@@ -18,6 +19,8 @@ final class LibraryStore: ObservableObject {
                 preferences.lookAhead = clamped
                 return
             }
+            L10n.currentLanguage = preferences.language
+            ShelfStyle.currentTheme = preferences.accentTheme
             save()
             if oldValue.lookAhead != preferences.lookAhead {
                 scheduleFillDownloadWindow()
@@ -39,7 +42,11 @@ final class LibraryStore: ObservableObject {
     private var syncDebounceTask: Task<Void, Never>?
     private var fillWindowDebounceTask: Task<Void, Never>?
 
-    struct Snapshot: Codable {
+    var accentColor: Color {
+        preferences.accentTheme.color
+    }
+
+    struct Snapshot: Codable, Sendable {
         var subscriptions: [Subscription]
         var progress: [String: PlaybackProgress]
         var preferences: Preferences
@@ -63,6 +70,8 @@ final class LibraryStore: ObservableObject {
             episodeSkipOverrides = saved.episodeSkipOverrides ?? [:]
             dubSkipOverrides = saved.dubSkipOverrides ?? [:]
         }
+        L10n.currentLanguage = preferences.language
+        ShelfStyle.currentTheme = preferences.accentTheme
         isRestoringSnapshot = false
 
         if startICloudSync {
@@ -373,21 +382,31 @@ final class LibraryStore: ObservableObject {
     }
 
     private func save() {
-        do {
-            try DiskStore.write(
-                Snapshot(
-                    subscriptions: subscriptions,
-                    progress: progress,
-                    preferences: preferences,
-                    lastChecked: lastChecked,
-                    preferredDubByAnime: preferredDubByAnime,
-                    episodeSkipOverrides: episodeSkipOverrides,
-                    dubSkipOverrides: dubSkipOverrides
-                ),
-                name: storageName
-            )
-        } catch {
-            errorMessage = "Не удалось сохранить библиотеку: \(error.localizedDescription)"
+        let snapshot = Snapshot(
+            subscriptions: subscriptions,
+            progress: progress,
+            preferences: preferences,
+            lastChecked: lastChecked,
+            preferredDubByAnime: preferredDubByAnime,
+            episodeSkipOverrides: episodeSkipOverrides,
+            dubSkipOverrides: dubSkipOverrides
+        )
+        if AniShelfApp.isTesting {
+            do {
+                try DiskStore.write(snapshot, name: storageName)
+            } catch {
+                errorMessage = "Не удалось сохранить библиотеку: \(error.localizedDescription)"
+            }
+        } else {
+            let fileName = storageName
+            DiskStore.writeAsync(snapshot, name: fileName) { [weak self] error in
+                Task { @MainActor in
+                    self?.errorMessage = L10n.t(
+                        "Не удалось сохранить библиотеку: \(error.localizedDescription)",
+                        "Failed to save library: \(error.localizedDescription)"
+                    )
+                }
+            }
         }
     }
 }

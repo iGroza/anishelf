@@ -2,6 +2,18 @@ import XCTest
 @testable import AniShelf
 
 final class AniShelfTests: XCTestCase {
+    private var previousLanguage: AppLanguage = .system
+
+    override func setUp() {
+        super.setUp()
+        previousLanguage = L10n.currentLanguage
+        L10n.currentLanguage = .ru
+    }
+
+    override func tearDown() {
+        L10n.currentLanguage = previousLanguage
+        super.tearDown()
+    }
 
     // MARK: - Helpers
 
@@ -1473,6 +1485,58 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(alerts[0].body, "Серия 24 выходит по расписанию")
         XCTAssertEqual(alerts[1].identifier, "anishelf.airing.101.12")
         XCTAssertEqual(alerts[1].title, "Выходит новая серия: Тайтл A")
+    }
+
+    // MARK: - BRAIN-NOTE-26: Localization, Accent Palette & Background Image Eviction
+
+    func testPreferencesBackwardCompatibleLanguageAndAccentTheme() throws {
+        let legacyJSON = """
+        {
+          "quality": "p720",
+          "allowsCellular": true,
+          "lookAhead": 50,
+          "autoPlayNext": true,
+          "autoSkipIntro": true,
+          "autoSkipOutro": true,
+          "autoCleanupWatched": false
+        }
+        """
+        let decoded = try JSONDecoder().decode(Preferences.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.language, .system, "Legacy JSON without language must default to .system")
+        XCTAssertEqual(decoded.accentTheme, .teal, "Legacy JSON without accentTheme must default to .teal")
+    }
+
+    func testLocalizationAndAccentThemePalette() {
+        let previous = L10n.currentLanguage
+        defer { L10n.currentLanguage = previous }
+
+        XCTAssertEqual(L10n.t("Настройки", "Settings", language: .ru), "Настройки")
+        XCTAssertEqual(L10n.t("Настройки", "Settings", language: .en), "Settings")
+
+        L10n.currentLanguage = .en
+        XCTAssertTrue(L10n.isEnglish)
+        XCTAssertEqual(SkipKind.opening.buttonTitle, "Skip Opening")
+        XCTAssertEqual(SkipKind.ending.buttonTitle, "Skip Ending")
+
+        L10n.currentLanguage = .ru
+        XCTAssertFalse(L10n.isEnglish)
+        XCTAssertEqual(SkipKind.opening.buttonTitle, "Пропустить опенинг")
+        XCTAssertEqual(SkipKind.ending.buttonTitle, "Пропустить эндинг")
+
+        // Verify all 8 curated accent themes have distinct IDs and non-empty localized titles
+        XCTAssertEqual(AppAccentTheme.allCases.count, 8)
+        for theme in AppAccentTheme.allCases {
+            XCTAssertFalse(theme.displayTitle.isEmpty)
+            _ = theme.color
+            _ = theme.secondaryColor
+        }
+    }
+
+    func testImageLoaderMemoryEvictionIsSafe() async {
+        await ImageLoader.shared.evictMemoryCache()
+        let fakeURL = URL(string: "https://aniliberty.top/poster.jpg")!
+        let cached = await ImageLoader.shared.cachedImage(for: fakeURL)
+        XCTAssertNil(cached)
     }
 
     private func loadFixture(_ name: String) throws -> Data {

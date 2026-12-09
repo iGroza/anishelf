@@ -503,13 +503,30 @@ final class DownloadManager: NSObject, ObservableObject {
 
     @discardableResult
     private func persist() -> Bool {
-        do {
-            try DiskStore.write(records, name: persistenceName)
-            try DiskStore.write(suppressedEpisodeIDs.sorted(), name: suppressionsName)
+        let recordsSnapshot = records
+        let suppressedSnapshot = suppressedEpisodeIDs.sorted()
+        if AniShelfApp.isTesting {
+            do {
+                try DiskStore.write(recordsSnapshot, name: persistenceName)
+                try DiskStore.write(suppressedSnapshot, name: suppressionsName)
+                return true
+            } catch {
+                errorMessage = "Не удалось сохранить загрузки: \(error.localizedDescription)"
+                return false
+            }
+        } else {
+            let pName = persistenceName
+            let sName = suppressionsName
+            DiskStore.writeAsync(recordsSnapshot, name: pName) { [weak self] error in
+                Task { @MainActor in
+                    self?.errorMessage = L10n.t(
+                        "Не удалось сохранить загрузки: \(error.localizedDescription)",
+                        "Failed to save downloads: \(error.localizedDescription)"
+                    )
+                }
+            }
+            DiskStore.writeAsync(suppressedSnapshot, name: sName)
             return true
-        } catch {
-            errorMessage = "Не удалось сохранить загрузки: \(error.localizedDescription)"
-            return false
         }
     }
 

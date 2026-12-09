@@ -439,7 +439,7 @@ struct EpisodePickerRow: View {
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
                             if isCurrent {
-                                Text("Сейчас")
+                                Text(L10n.t("Сейчас", "Now"))
                                     .font(.caption2.weight(.bold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 7)
@@ -538,19 +538,19 @@ struct EpisodePickerRow: View {
                         downloads.remove(record)
                     }
                 } else {
-                    Button("Скачать", systemImage: "arrow.down.circle") {
+                    Button(L10n.t("Скачать", "Download"), systemImage: "arrow.down.circle") {
                         ShelfHaptics.impact(.medium)
                         downloads.enqueue(anime: anime, episode: episode)
                     }
                     .disabled(!episode.isStreamable)
                 }
                 if progress?.completed == true {
-                    Button("Снять отметку просмотра", systemImage: "circle") {
+                    Button(L10n.t("Снять отметку просмотра", "Mark Unwatched"), systemImage: "circle") {
                         ShelfHaptics.impact(.light)
                         library.markUnwatched(episode)
                     }
                 } else {
-                    Button("Отметить просмотренным", systemImage: "checkmark.circle") {
+                    Button(L10n.t("Отметить просмотренным", "Mark Watched"), systemImage: "checkmark.circle") {
                         ShelfHaptics.success()
                         library.markWatched(episode, in: anime)
                         Task { await downloads.reconcile() }
@@ -601,8 +601,8 @@ struct EpisodePickerRow: View {
 
     private func activeDownloadLabel(for record: DownloadRecord) -> String {
         switch record.status {
-        case .completed: return "Скачано"
-        case .queued: return "В очереди"
+        case .completed: return L10n.t("Скачано", "Downloaded")
+        case .queued: return L10n.t("В очереди", "Queued")
         case .downloading: return "\(Int(min(1, max(0, record.progress)) * 100))%"
         case .failed: return ""
         }

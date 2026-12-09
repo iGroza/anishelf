@@ -479,10 +479,11 @@ struct Episode: Codable, Identifiable, Hashable {
 
     var title: String {
         let number = Self.formatOrdinal(ordinal)
+        let prefix = L10n.t("Серия", "Episode")
         if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "Серия \(number) · \(name)"
+            return "\(prefix) \(number) · \(name)"
         }
-        return "Серия \(number)"
+        return "\(prefix) \(number)"
     }
 
     var availableQualities: [VideoQuality] {
@@ -670,6 +671,8 @@ struct Preferences: Codable, Equatable {
     var autoCleanupWatched: Bool = false
     var notifyNewEpisodes: Bool = true
     var notifyAiringSchedule: Bool = true
+    var language: AppLanguage = .system
+    var accentTheme: AppAccentTheme = .teal
 
     init(
         quality: VideoQuality = .p720,
@@ -680,7 +683,9 @@ struct Preferences: Codable, Equatable {
         autoSkipOutro: Bool = true,
         autoCleanupWatched: Bool = false,
         notifyNewEpisodes: Bool = true,
-        notifyAiringSchedule: Bool = true
+        notifyAiringSchedule: Bool = true,
+        language: AppLanguage = .system,
+        accentTheme: AppAccentTheme = .teal
     ) {
         self.quality = quality
         self.allowsCellular = allowsCellular
@@ -691,11 +696,14 @@ struct Preferences: Codable, Equatable {
         self.autoCleanupWatched = autoCleanupWatched
         self.notifyNewEpisodes = notifyNewEpisodes
         self.notifyAiringSchedule = notifyAiringSchedule
+        self.language = language
+        self.accentTheme = accentTheme
     }
 
     enum CodingKeys: String, CodingKey {
         case quality, allowsCellular, lookAhead, autoPlayNext, autoSkipIntro, autoSkipOutro, autoCleanupWatched
         case notifyNewEpisodes, notifyAiringSchedule
+        case language, accentTheme
     }
 
     init(from decoder: Decoder) throws {
@@ -710,6 +718,8 @@ struct Preferences: Codable, Equatable {
         autoCleanupWatched = (try? c.decode(Bool.self, forKey: .autoCleanupWatched)) ?? false
         notifyNewEpisodes = (try? c.decodeIfPresent(Bool.self, forKey: .notifyNewEpisodes)) ?? true
         notifyAiringSchedule = (try? c.decodeIfPresent(Bool.self, forKey: .notifyAiringSchedule)) ?? true
+        language = (try? c.decodeIfPresent(AppLanguage.self, forKey: .language)) ?? .system
+        accentTheme = (try? c.decodeIfPresent(AppAccentTheme.self, forKey: .accentTheme)) ?? .teal
     }
 }
 

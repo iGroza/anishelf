@@ -210,7 +210,10 @@ struct DetailView: View {
                                 ShelfHaptics.impact(.medium)
                                 selection = PlaybackSelection(anime: anime, episode: episode)
                             } label: {
-                                Label(isResuming ? "Продолжить" : "Смотреть", systemImage: "play.fill")
+                                Label(
+                                    isResuming ? L10n.t("Продолжить", "Continue") : L10n.t("Смотреть", "Watch"),
+                                    systemImage: "play.fill"
+                                )
                                     .font(.subheadline.weight(.semibold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 6)
@@ -233,7 +236,7 @@ struct DetailView: View {
                             }
                         } label: {
                             Label(
-                                library.isSubscribed(anime.id) ? "На полке" : "На полку",
+                                library.isSubscribed(anime.id) ? L10n.t("На полке", "On Shelf") : L10n.t("На полку", "Add to Shelf"),
                                 systemImage: library.isSubscribed(anime.id) ? "checkmark" : "plus"
                             )
                             .font(.subheadline.weight(.semibold))

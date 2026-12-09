@@ -4,12 +4,28 @@ import UIKit
 #endif
 
 enum ShelfStyle {
+    private static let themeLock = NSLock()
+    private static var _currentTheme: AppAccentTheme = .teal
+
+    static var currentTheme: AppAccentTheme {
+        get {
+            themeLock.lock()
+            defer { themeLock.unlock() }
+            return _currentTheme
+        }
+        set {
+            themeLock.lock()
+            _currentTheme = newValue
+            themeLock.unlock()
+        }
+    }
+
     static let background = Color(red: 0.035, green: 0.055, blue: 0.095)
     static let backgroundDeep = Color(red: 0.02, green: 0.035, blue: 0.068)
     static let card = Color(red: 0.075, green: 0.105, blue: 0.16)
     static let elevated = Color(red: 0.11, green: 0.15, blue: 0.22)
-    static let accent = Color(red: 0.25, green: 0.88, blue: 0.76)
-    static let accentSecondary = Color(red: 0.22, green: 0.62, blue: 0.94)
+    static var accent: Color { currentTheme.color }
+    static var accentSecondary: Color { currentTheme.secondaryColor }
 
     static var ambientBackground: some View {
         ZStack {
