@@ -522,7 +522,6 @@ final class DownloadManager: NSObject, ObservableObject {
         // 2. nsurlsessiond background downloads under Library/Caches/com.apple.nsurlsessiond/Downloads/<bundleID-or-session>/...
         var allowedDownloadRoots: Set<String> = [
             "dev.igroza.AniShelf",
-            "dev.agkirill.AniShelf",
             "personal.anishelf.app",
             "personal.anishelf.downloads.manual",
             "personal.anishelf.downloads.automatic",

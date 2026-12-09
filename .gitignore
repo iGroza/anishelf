@@ -1,5 +1,9 @@
 build/
+DerivedData/
 artifacts/
+*.xcresult
 **/xcuserdata/
 *.xcuserstate
 .DS_Store
+AniShelf.xcodeproj/
+*.xcconfig.local

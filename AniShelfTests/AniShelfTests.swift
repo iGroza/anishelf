@@ -464,11 +464,11 @@ final class AniShelfTests: XCTestCase {
 
     func testDownloadPathContainmentAcceptsSignedDeviceBundleSubdirectory() {
         let fakeLibrary = "/tmp/AniShelfTestContainer/Library"
-        let deviceBundlePath = URL(fileURLWithPath: "\(fakeLibrary)/Caches/com.apple.nsurlsessiond/Downloads/dev.agkirill.AniShelf/CFNetworkDownload_abc.movpkg")
+        let deviceBundlePath = URL(fileURLWithPath: "\(fakeLibrary)/Caches/com.apple.nsurlsessiond/Downloads/com.example.AniShelf/CFNetworkDownload_abc.movpkg")
         let customBundlePath = URL(fileURLWithPath: "\(fakeLibrary)/Caches/com.apple.nsurlsessiond/Downloads/com.custom.AniShelf/asset.movpkg")
         let foreignBundlePath = URL(fileURLWithPath: "\(fakeLibrary)/Caches/com.apple.nsurlsessiond/Downloads/com.other.App/asset.movpkg")
 
-        XCTAssertNotNil(DownloadManager.relativeAssetPath(for: deviceBundlePath, libraryRoot: fakeLibrary, bundleIdentifier: "dev.agkirill.AniShelf"))
+        XCTAssertNotNil(DownloadManager.relativeAssetPath(for: deviceBundlePath, libraryRoot: fakeLibrary, bundleIdentifier: "com.example.AniShelf"))
         XCTAssertNotNil(DownloadManager.relativeAssetPath(for: customBundlePath, libraryRoot: fakeLibrary, bundleIdentifier: "com.custom.AniShelf"))
         XCTAssertNil(DownloadManager.relativeAssetPath(for: foreignBundlePath, libraryRoot: fakeLibrary, bundleIdentifier: "dev.igroza.AniShelf"))
 
@@ -476,7 +476,7 @@ final class AniShelfTests: XCTestCase {
         let privateRoot = "/private/var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555/Library"
         let varAsset = URL(fileURLWithPath: "/var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555/Library/com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg")
         XCTAssertEqual(
-            DownloadManager.relativeAssetPath(for: varAsset, libraryRoot: privateRoot, bundleIdentifier: "dev.agkirill.AniShelf"),
+            DownloadManager.relativeAssetPath(for: varAsset, libraryRoot: privateRoot, bundleIdentifier: "com.example.AniShelf"),
             "com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg"
         )
     }

@@ -1,96 +1,146 @@
-# AniShelf
+<div align="center">
+  <img src="docs/screenshots/icon.png" width="112" height="112" alt="AniShelf App Icon" />
+  <h1>AniShelf</h1>
+  <p>
+    <strong>Native SwiftUI anime client for iOS, iPadOS, and macOS</strong><br/>
+    Crafted with Apple Liquid Glass, zero third-party dependencies, multi-source dubs, smart OP/ED skip, PiP mini-player, and offline HLS downloads.
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/Swift-5.9+-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
+    <img src="https://img.shields.io/badge/iOS-17%2B%20%7C%20Liquid%20Glass%2026-007AFF?style=flat-square&logo=apple&logoColor=white" alt="iOS" />
+    <img src="https://img.shields.io/badge/macOS-14%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS" />
+    <img src="https://img.shields.io/badge/Dependencies-Zero-34C759?style=flat-square" alt="Zero Dependencies" />
+    <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License: MIT" />
+  </p>
+</div>
 
-Personal native SwiftUI anime app for **iOS / iPadOS 17+** and **macOS 14+**, built with Apple SDKs only (zero third-party dependencies) and designed with Apple **Liquid Glass** (iOS/iPadOS/macOS 26+ native APIs with graceful fallbacks to `.ultraThinMaterial` and Reduce Transparency support). Powered by the public [AniLiberty](https://aniliberty.top) API v1.
+---
 
-## Features
+## Screenshots
 
-- **Apple Liquid Glass Design**:
-  - Native iOS/macOS 26+ `.glassEffect(...)`, `GlassEffectContainer`, `.glassEffectID` morphing filter chips, `.buttonStyle(.glass)` / `.glassProminent`, `.backgroundExtensionEffect()` hero poster backdrops, `tabBarMinimizeBehavior(.onScrollDown)`, and `tabViewBottomAccessory` mini continue-watching bar.
-  - Centralized fallback (`AniShelf/Views/LiquidGlass.swift`) for iOS 17–25 / macOS 14–25 and automatic solid-surface fallback when **Reduce Transparency** is enabled.
-  - Custom Liquid Glass **AppIcon** (iOS Any / Dark / Tinted 1024×1024 + full macOS squircle set), generated reproducibly by `design/icon/generate_icons.swift`.
-- **Catalog, Search & Schedule**: Browse the latest releases, filter ongoing titles, view the weekly release schedule grouped by day, search with debounce and cancellation, and paginate seamlessly.
-- **Library ("Моя полка")**: Subscribe to anime, track per-episode watch progress, continue watching from where you left off, and manually mark episodes watched/unwatched.
-- **Look-Ahead Auto-Downloads**: Automatically downloads upcoming episodes for subscribed anime using a sliding window of **up to N episodes after the last watched one** (default `50`, configurable `1...200`). New anime starts from episode 1; newly released episodes are queued automatically. Supports both Wi‑Fi and cellular (configurable), persists the queue across relaunches, limits concurrency to 2 active downloads, and requires manual retry on failures (no retry loops).
-- **Auto-Cleanup (Off by Default)**: Optional setting to automatically delete a downloaded episode **1 day (24 hours)** after it was watched.
-- **iCloud Drive Progress Sync**: Syncs watch progress JSON via an iCloud Drive ubiquity container (`Documents/AniShelfProgress.json`) using `NSFileCoordinator` and `NSFilePresenter`, resolving conflicts per episode by latest `updatedAt`. Downloaded videos are stored locally with `isExcludedFromBackup = true` and are **never** uploaded to iCloud. If iCloud or signing is unavailable (such as a free Personal Team), the app automatically falls back to local-only mode and reports status in Settings.
-- **YouTube-Grade Native Player**:
-  - Custom `AVPlayerLayer` surface with floating Liquid Glass controls so gestures are never swallowed.
-  - **Zero-tap binge watching**: starts immediately on open (resuming saved position), auto-skips openings (default ON), detects endings (explicit `ending.start` or last-15s fallback) to mark watched and auto-advance to the next episode with a cancelable 4s glass countdown card.
-  - **Long-press speed + drag control**: hold right half for fast-forward (starting `2×`) or left half for fast-rewind (native reverse rate if supported, otherwise smooth HLS timed seek scrubbing); drag finger right/left while holding to adjust speed (`1.25×`–`4×`) with a live Liquid Glass HUD.
-  - **Multi-tap seek**: consecutive taps on left/right sides seek with growing YouTube-style steps (`2` taps = `10s`, `3` = `15s`, `4` = `20s`, `+5s` per tap) with a Liquid Glass bubble.
-  - **True edge-to-edge fullscreen**: video fills under the Dynamic Island / safe areas, pinch out/in to toggle aspect-fill vs aspect-fit, landscape rotation toggle, hidden status bar & home indicator.
-  - **Working Picture-in-Picture**: `AVPictureInPictureController` bound directly to the custom `AVPlayerLayer` with `canStartPictureInPictureAutomaticallyFromInline = true` and UI restoration on stop.
-  - Speed menu (`0.5×`–`2×`), quality switching (`480p`/`720p`/`1080p`) preserving timestamp, offline-first playback, AirPlay (`AVRoutePickerView`), Now Playing + Lock Screen / media key remote commands, background audio on iOS, and macOS keyboard shortcuts (`Space`, `←`/`→`, `↑`/`↓`, `F`, `S`, `N`, `P`, `Esc`).
-- **Security Hygiene**: Strict HTTPS-only host allowlists for API, poster, and stream URLs; bounded streaming response sizes; bounded downsampled poster memory/disk cache (`ImageLoader`); defensive numeric validation; canonicalized path-containment checks before deleting downloaded assets; no secrets or OAuth tokens in the repository.
+### iOS (Liquid Glass)
 
-## Building Locally
+| Каталог и расписание | Карточка и выбор озвучки | Поиск и диапазоны серий | Плеер и OP/ED | Загрузки и хранилище |
+| :---: | :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/ios-catalog.jpg" width="180" alt="iOS Catalog" /> | <img src="docs/screenshots/ios-detail-dubs.jpg" width="180" alt="iOS Detail & Dubs" /> | <img src="docs/screenshots/ios-episode-search.jpg" width="180" alt="iOS Episode Search" /> | <img src="docs/screenshots/ios-player.jpg" width="180" alt="iOS Player" /> | <img src="docs/screenshots/ios-downloads.jpg" width="180" alt="iOS Downloads" /> |
+
+### macOS
+
+<div align="center">
+  <img src="docs/screenshots/macos-catalog.jpg" width="760" alt="macOS AniShelf" />
+</div>
+
+---
+
+## Key Features
+
+- **Apple Liquid Glass UI (iOS / iPadOS / macOS)**
+  - Native iOS/macOS 26+ `.glassEffect(...)`, `GlassEffectContainer`, morphing filter chips, `.buttonStyle(.glass)` / `.glassProminent`, `.backgroundExtensionEffect()` hero backdrops, `tabBarMinimizeBehavior(.onScrollDown)`, and `tabViewBottomAccessory` mini-bar.
+  - Graceful fallback to `.ultraThinMaterial` on iOS 17–25 / macOS 14–25 and automatic solid-surface adaptation for **Reduce Transparency**.
+  - Custom Liquid Glass **AppIcon** (iOS Any / Dark / Tinted + full macOS squircle set), reproducibly generated via `design/icon/generate_icons.swift`.
+- **Multi-Source Catalog, Dubs & Episode Metadata**
+  - Combines **AniLiberty** (API v1) and **Kodik** (multi-dub Russian translations with per-anime dub memory and on-demand HLS resolution).
+  - Automatic **multi-source metadata merge** prioritizing the active source, falling back to sibling dubs and **AniZip** (`api.ani.zip`) for Russian episode titles and runtimes — displayed across anime cards, searchable episode picker, player top bar, next-episode overlay, Continue Watching, and Downloads.
+  - Fast searchable **Episode Picker** with range buckets (for 1,000+ episode series), instant jump-to-number, and sort order toggle, available both on the anime card and inside the player.
+- **YouTube-Grade Native `AVPlayerLayer` Player**
+  - **Shared app-level playback session**: minimize the player with the chevron button or start system **Picture-in-Picture** to keep watching while browsing the app, with a live Liquid Glass **mini-player bar** above the tab bar and seamless restore.
+  - **Zero-tap binge watching**: instant autoplay from saved timestamp, resilient stall/interruption/foreground recovery with fresh stream re-resolve, and seamless in-player dub & episode switching.
+  - **Smart OP/ED Skip**: native Liquid Glass skip pill with left-to-right animated countdown fill and inline cancel (`xmark`) to stay in manual mode; **AniSkip** (`api.aniskip.com`) + closest-duration sibling dub fallback + simplified active-by-default manual OP/ED slider editor with automatic smart scope.
+  - **Gestures & Controls**: YouTube-style multi-tap seek (`10s → 15s → 20s…`), hold-to-speed (`1.25×–4×`) with horizontal drag control, pinch-to-fill edge-to-edge under Dynamic Island, smooth snap-free timeline scrubber with OP/ED zone markers, AirPlay, Now Playing / Lock Screen controls, and macOS keyboard shortcuts (`Space`, `←`/`→`, `↑`/`↓`, `F`, `S`, `N`, `P`, `Esc`).
+- **Offline HLS Downloads & Watch Progress**
+  - Downloads both AniLiberty and Kodik HLS streams into offline `.movpkg` packages via `AVAssetDownloadURLSession` (up to 2 concurrent downloads, persisted across relaunches).
+  - **Look-ahead auto-downloads**: sliding window of upcoming episodes (`1…200`, default `50`) for subscribed titles, real on-disk storage calculation per episode/anime, one-tap force delete, and optional 24-hour post-watch auto-cleanup.
+  - **Smart watch progress**: auto-infers earlier episodes as watched when completing a later episode, cancels obsolete queued downloads, displays Russian watch timestamps (`Сегодня в 21:10`, `Вчера в 19:45`), and supports optional **iCloud Drive** progress sync (`NSFileCoordinator`, never syncing video files).
+- **Security & Privacy Hygiene**
+  - Strict HTTPS-only host allowlists (`URLPolicy`), bounded streaming response sizes, downsampled disk/memory image cache (`ImageLoader`), canonicalized path containment before deleting downloaded assets, and zero third-party SDKs or analytics.
+
+---
+
+## Architecture
+
+```text
+AniShelf/
+├── App/          # App entry point, Scene/Window wiring, Liquid Glass RootTabView
+├── Core/         # Models, LibraryStore, PlaybackSession, PlayerEngines, MetadataMerger,
+│                 # CleanupPlanner, ICloudProgressSync, URLPolicy, ImageLoader, DiskStore
+├── Services/     # AniLibertyAPI, KodikService, AniSkipService, EpisodeMetadataService, DownloadManager
+├── Views/        # CatalogView, DetailView, EpisodePickerView, PlayerView,
+│                 # SkipTimingsEditorSheet, DownloadsView, LibraryView, SettingsView, LiquidGlass
+└── Assets.xcassets/
+AniShelfTests/    # 37 unit tests covering models, parsers, skip engines, downloads & playback state
+design/icon/      # Reproducible Liquid Glass AppIcon generator (CoreGraphics Swift script)
+project.yml       # XcodeGen specification (iOS + macOS targets)
+```
+
+---
+
+## Requirements & Building Locally
 
 ### Prerequisites
-- macOS with Xcode 16+ (tested on Xcode 27.0)
+- macOS with Xcode 16+ (tested with Xcode 26/27 SDKs)
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 
-### Regenerate AppIcon & Xcode Project
+### 1. Generate the Xcode Project
 ```bash
+# Optional: regenerate AppIcon assets
 swift design/icon/generate_icons.swift
+
+# Generate AniShelf.xcodeproj from project.yml
 xcodegen generate
 ```
 
-### Build Without Signing (Simulator & macOS)
+### 2. Build & Test Without Signing (Simulator & macOS)
 ```bash
-# iOS Simulator
-xcodebuild -project AniShelf.xcodeproj \
-  -scheme AniShelf \
-  -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
-  CODE_SIGNING_ALLOWED=NO build
-
-# macOS
-xcodebuild -project AniShelf.xcodeproj \
-  -scheme AniShelfMac \
-  -destination 'platform=macOS' \
-  CODE_SIGNING_ALLOWED=NO build
-```
-
-### Run Unit Tests
-```bash
+# Run iOS Simulator unit tests
 xcodebuild -project AniShelf.xcodeproj \
   -scheme AniShelf \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
   CODE_SIGNING_ALLOWED=NO test
+
+# Build macOS app
+xcodebuild -project AniShelf.xcodeproj \
+  -scheme AniShelfMac \
+  -destination 'platform=macOS' \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGN_ENTITLEMENTS=AniShelf/AniShelfMac-Personal.entitlements \
+  build
 ```
 
-## Installing a Signed Release Build on iPhone (Free Personal Team)
-
-Free Apple Personal Teams cannot provision the iCloud capability. AniShelf provides `AniShelf/AniShelf-Personal.entitlements` (no iCloud keys) so you can sign and install a Release build cleanly while running in local-only mode:
+### 3. Install Signed Release Build on iPhone (Free Personal Team)
+Free Apple Personal Teams cannot provision the iCloud capability. Use `AniShelf/AniShelf-Personal.entitlements` to build and install cleanly in local-only mode:
 
 ```bash
-# 1. Build signed Release .app for iPhone (Personal Team VY584L2N3F)
+# 1. Build signed Release .app for iPhone
 xcodebuild -project AniShelf.xcodeproj \
   -scheme AniShelf \
   -configuration Release \
   -destination 'generic/platform=iOS' \
   -allowProvisioningUpdates \
-  DEVELOPMENT_TEAM=VY584L2N3F \
+  DEVELOPMENT_TEAM=<YOUR_TEAM_ID> \
   CODE_SIGN_STYLE=Automatic \
   CODE_SIGN_ENTITLEMENTS=AniShelf/AniShelf-Personal.entitlements \
   -derivedDataPath build/DerivedDataRelease \
   build
 
-# 2. Install to connected iPhone (replace device UDID if needed)
+# 2. Install to connected iPhone
 xcrun devicectl device install app \
-  --device 00008140-000E34541EA3001C \
+  --device <DEVICE_UDID> \
   build/DerivedDataRelease/Build/Products/Release-iphoneos/AniShelf.app
 ```
 
-- **First-time iPhone setup**: Enable *Settings → Privacy & Security → Developer Mode*, and trust your developer certificate under *Settings → General → VPN & Device Management*.
-- **7-Day Re-Sign Note**: Apps signed with a free Personal Team expire after **7 days**. Re-run the two commands above (keeping bundle ID `dev.igroza.AniShelf`) to refresh the signature — your library, progress, and downloaded episodes remain intact.
+> **Note:** On a free Personal Team, Developer Mode must be enabled on iOS (*Settings → Privacy & Security → Developer Mode*) and the app must be re-signed every 7 days (keeping the same bundle identifier preserves your library, watch progress, and offline downloads).
+> With a paid Apple Developer Program team, use the default `AniShelf/AniShelf.entitlements` and `AniShelf/AniShelfMac.entitlements` to enable iCloud Drive progress sync.
 
-## iCloud Drive Sync Setup (Paid Apple Developer Team)
+---
 
-If you sign with a paid Apple Developer Program team, use the default entitlements (`AniShelf/AniShelf.entitlements` and `AniShelf/AniShelfMac.entitlements`), which are pre-configured for `iCloud.$(CFBundleIdentifier)` (`iCloud.dev.igroza.AniShelf`).
+## Known Platform Limits
 
-## Known iOS & macOS Background Limits
+- **iOS Simulator**: Apple's `AVAssetDownloadURLSession` does not download HLS streams on the iOS Simulator (works on physical iPhone/iPad devices). Streaming playback works on both Simulator and devices.
+- **Background Refresh**: `BGAppRefreshTask` on iOS is scheduled opportunistically by the system; opening the app always refreshes subscriptions immediately.
 
-- **`BGAppRefreshTask` on iOS**: iOS schedules background app refresh opportunistically based on battery, Low Power Mode, network, and app usage patterns. Opening the app always refreshes subscriptions immediately.
-- **Discretionary Background Downloads**: Automatic look-ahead downloads use a discretionary `AVAssetDownloadURLSession`. iOS may pause or defer them under Low Power Mode or thermal pressure. Manual downloads use a separate non-discretionary session.
-- **iOS Simulator Limitation**: Apple's `AVAssetDownloadURLSession` does not download HLS streams on the iOS Simulator (works on physical iPhone/iPad devices). Streaming playback works on both Simulator and devices.
-- **macOS Refresh**: On macOS, subscriptions refresh on launch, manually via the refresh button, and periodically every 30 minutes while running.
+---
+
+## Disclaimer & Credits
+
+AniShelf is a personal open-source and educational project licensed under the [MIT License](LICENSE).
+All anime catalog data, streams, translations, skip timings, and episode metadata are provided by third-party public services ([AniLiberty](https://aniliberty.top), [AniSkip](https://aniskip.com), [AniZip](https://ani.zip), and public Kodik embeds) and belong to their respective owners.
