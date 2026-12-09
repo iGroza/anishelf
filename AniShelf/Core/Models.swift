@@ -195,22 +195,23 @@ enum WatchTimestampFormatter {
     }
 
     static func shortDateTime(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let locale = L10n.isEnglish ? Locale(identifier: "en_US") : Locale(identifier: "ru_RU")
         let timeFormatter = DateFormatter()
-        timeFormatter.locale = Locale(identifier: "ru_RU")
+        timeFormatter.locale = locale
         timeFormatter.calendar = calendar
         timeFormatter.timeZone = calendar.timeZone
         timeFormatter.dateFormat = "HH:mm"
         let timePart = timeFormatter.string(from: date)
 
         if calendar.isDate(date, inSameDayAs: now) {
-            return "сегодня, \(timePart)"
+            return L10n.t("сегодня, \(timePart)", "today, \(timePart)")
         }
         if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
            calendar.isDate(date, inSameDayAs: yesterday) {
-            return "вчера, \(timePart)"
+            return L10n.t("вчера, \(timePart)", "yesterday, \(timePart)")
         }
         let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "ru_RU")
+        dateFormatter.locale = locale
         dateFormatter.calendar = calendar
         dateFormatter.timeZone = calendar.timeZone
         dateFormatter.dateFormat = "d MMM"

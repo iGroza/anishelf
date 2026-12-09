@@ -458,10 +458,17 @@ struct EpisodePickerRow: View {
 
                         HStack(spacing: 8) {
                             if let progress, progress.completed {
-                                Text(WatchTimestampFormatter.label(for: progress))
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                HStack(spacing: 5) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.green)
+                                        .help(L10n.t("Просмотрено", "Watched"))
+                                        .accessibilityLabel(L10n.t("Просмотрено", "Watched"))
+                                    Text(WatchTimestampFormatter.shortDateTime(progress.completedAt ?? progress.updatedAt))
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
                             } else if let progress, progress.duration > 0, progress.seconds > 0 {
                                 VStack(alignment: .leading, spacing: 3) {
                                     ProgressView(value: min(1, max(0, progress.seconds / progress.duration)))
