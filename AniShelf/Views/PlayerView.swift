@@ -329,6 +329,7 @@ final class PlaybackController: NSObject, ObservableObject {
             selectEpisode(closest, at: 0)
             showFeedback("\(dub.title) · \(closest.title)")
         }
+        scheduleControlsAutoHide()
     }
 
     func refreshResolvedTimings() {
@@ -854,7 +855,7 @@ final class PlaybackController: NSObject, ObservableObject {
     // MARK: - Controls & Gestures
 
     func toggleControlsVisibility() {
-        withAnimation(.easeInOut(duration: 0.22)) {
+        withAnimation(.easeInOut(duration: 0.25)) {
             controlsVisible.toggle()
         }
         if controlsVisible && isPlaying {
@@ -864,16 +865,27 @@ final class PlaybackController: NSObject, ObservableObject {
         }
     }
 
-    func scheduleControlsAutoHide() {
+    func scheduleControlsAutoHide(delaySeconds: Double = 3.5) {
         autoHideControlsTask?.cancel()
         guard isPlaying, !isScrubbingTimeline else { return }
         autoHideControlsTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3.5))
+            try? await Task.sleep(for: .seconds(delaySeconds))
             guard let self, !Task.isCancelled, self.isPlaying, !self.isScrubbingTimeline else { return }
             withAnimation(.easeInOut(duration: 0.25)) {
                 self.controlsVisible = false
             }
         }
+    }
+
+    /// Extends the auto-hide timer when opening an in-player Menu (Speed / Quality / Dub)
+    /// so controls do not fade out or dismiss the menu while the user is picking an option.
+    func holdControlsForMenuInteraction() {
+        if !controlsVisible {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                controlsVisible = true
+            }
+        }
+        scheduleControlsAutoHide(delaySeconds: 12.0)
     }
 
     func handleTap(normalizedX: CGFloat) {
@@ -1093,6 +1105,7 @@ final class PlaybackController: NSObject, ObservableObject {
         }
         updateNowPlayingInfo()
         showFeedback("\(clamped.formatted())×")
+        scheduleControlsAutoHide()
     }
 
     func enforcePlaybackRateIfNeeded() {
@@ -1132,6 +1145,7 @@ final class PlaybackController: NSObject, ObservableObject {
         save()
         quality = newQuality
         start(at: position.isFinite ? position : 0)
+        scheduleControlsAutoHide()
     }
 
     func seek(_ seconds: Double, completion: ((Bool) -> Void)? = nil) {
@@ -1612,26 +1626,50 @@ struct PlayerView: View {
     }
 
     var body: some View {
+        let controlsShown = playback.controlsVisible && playback.longPressScrub == nil
         ZStack {
             // Edge-to-edge video surface extending behind Dynamic Island / safe areas.
+            // Gestures live on this bottom layer so they never wrap or intercept controls/menus.
             PlayerLayerSurface(controller: playback, isAspectFill: playback.isAspectFill)
                 .ignoresSafeArea()
                 #if os(macOS)
                 .onTapGesture { playback.toggleControlsVisibility() }
                 #endif
 
-            // Floating Liquid Glass controls overlay.
-            if playback.controlsVisible && playback.longPressScrub == nil {
-                VStack {
-                    topBar
-                    Spacer()
-                    centerTransport
-                    Spacer()
-                    bottomControls
-                }
-                .padding(.vertical, 10)
-                .transition(.opacity)
+            // Top & bottom legibility scrim gradients fading smoothly with controls.
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [Color.black.opacity(0.48), Color.black.opacity(0.0)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 140)
+                Spacer()
+                LinearGradient(
+                    colors: [Color.black.opacity(0.0), Color.black.opacity(0.56)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 170)
             }
+            .ignoresSafeArea()
+            .opacity(controlsShown ? 1 : 0)
+            .allowsHitTesting(false)
+            .animation(.easeInOut(duration: 0.25), value: controlsShown)
+
+            // Floating Liquid Glass controls overlay — kept mounted with smooth opacity fade
+            // so hiding/showing never pops abruptly and open Menus are never torn down mid-tap.
+            VStack {
+                topBar
+                Spacer()
+                centerTransport
+                Spacer()
+                bottomControls
+            }
+            .padding(.vertical, 10)
+            .opacity(controlsShown ? 1 : 0)
+            .allowsHitTesting(controlsShown)
+            .animation(.easeInOut(duration: 0.25), value: controlsShown)
 
             // Multi-tap seek bubbles (left / right), rendered above transport controls with upward offset when controls are visible.
             if let bubble = playback.multiTapBubble {
@@ -2019,6 +2057,9 @@ struct PlayerView: View {
             DubSwitcherPill(anime: playback.anime) { dub in
                 playback.switchDub(dub)
             }
+            .simultaneousGesture(TapGesture().onEnded {
+                playback.holdControlsForMenuInteraction()
+            })
 
             if playback.isPiPSupported {
                 Button {
@@ -2217,15 +2258,15 @@ struct PlayerView: View {
             ShelfGlassContainer(spacing: 10) {
                 HStack(spacing: 12) {
                     Menu {
-                        ForEach(rates, id: \.self) { rate in
-                            Button {
-                                playback.setPlaybackRate(rate)
-                            } label: {
-                                if rate == playback.rate {
-                                    Label("\(rate.formatted())×", systemImage: "checkmark")
-                                } else {
-                                    Text("\(rate.formatted())×")
-                                }
+                        Picker(
+                            L10n.t("Скорость", "Speed"),
+                            selection: Binding(
+                                get: { playback.rate },
+                                set: { playback.setPlaybackRate($0) }
+                            )
+                        ) {
+                            ForEach(rates, id: \.self) { rate in
+                                Text("\(rate.formatted())×").tag(rate)
                             }
                         }
                     } label: {
@@ -2234,22 +2275,28 @@ struct PlayerView: View {
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("Скорость воспроизведения")
+                    .simultaneousGesture(TapGesture().onEnded {
+                        playback.holdControlsForMenuInteraction()
+                    })
+                    .accessibilityLabel(L10n.t("Скорость воспроизведения", "Playback speed"))
 
                     let qualities = playback.episode.availableQualities.isEmpty
                         ? VideoQuality.allCases
                         : playback.episode.availableQualities
                     Menu {
-                        ForEach(qualities) { quality in
-                            Button {
-                                playback.changeQuality(quality)
-                            } label: {
-                                if quality == playback.quality {
-                                    Label(quality.title, systemImage: "checkmark")
-                                } else {
-                                    Text(quality.title)
-                                }
+                        Picker(
+                            L10n.t("Качество", "Quality"),
+                            selection: Binding(
+                                get: { playback.quality },
+                                set: { playback.changeQuality($0) }
+                            )
+                        ) {
+                            ForEach(qualities) { quality in
+                                Text(quality.title).tag(quality)
                             }
                         }
                     } label: {
@@ -2258,9 +2305,15 @@ struct PlayerView: View {
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(playback.isOffline ? Color.white.opacity(0.45) : Color.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                     }
+                    .simultaneousGesture(TapGesture().onEnded {
+                        playback.holdControlsForMenuInteraction()
+                    })
                     .disabled(playback.isOffline)
-                    .accessibilityLabel("Качество видео")
+                    .accessibilityLabel(L10n.t("Качество видео", "Video quality"))
 
                     Button {
                         playback.setAspectFill(!playback.isAspectFill)

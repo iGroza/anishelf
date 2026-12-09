@@ -12,17 +12,20 @@ struct DubSwitcherPill: View {
     var body: some View {
         let dubs = anime.availableDubs
         Menu {
-            ForEach(dubs) { dub in
-                Button {
-                    ShelfHaptics.impact(.light)
-                    library.setPreferredDub(dub.id, for: anime.id)
-                    onSelectDub?(dub)
-                } label: {
-                    if dub.id == currentDub.id {
-                        Label("\(dub.title) (\(dub.sortedEpisodes.count))", systemImage: "checkmark")
-                    } else {
-                        Text("\(dub.title) (\(dub.sortedEpisodes.count))")
+            Picker(
+                L10n.t("Озвучка", "Dub"),
+                selection: Binding(
+                    get: { currentDub.id },
+                    set: { newID in
+                        guard let dub = dubs.first(where: { $0.id == newID }) else { return }
+                        ShelfHaptics.impact(.light)
+                        library.setPreferredDub(dub.id, for: anime.id)
+                        onSelectDub?(dub)
                     }
+                )
+            ) {
+                ForEach(dubs) { dub in
+                    Text("\(dub.title) (\(dub.sortedEpisodes.count))").tag(dub.id)
                 }
             }
             if dubs.count == 1 {
