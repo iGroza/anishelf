@@ -37,6 +37,7 @@ struct DubSwitcherPill: View {
                 Text(currentDub.title)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2)
                     .foregroundStyle(.secondary)

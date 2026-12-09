@@ -1444,6 +1444,10 @@ struct AirPlayRoutePicker: NSViewRepresentable {
 
 struct PlayerView: View {
     @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
     @ObservedObject var playback: PlaybackController
     let isExpanded: Bool
     let onMinimize: () -> Void
@@ -1828,78 +1832,139 @@ struct PlayerView: View {
         .shelfGlass(.regular, in: Capsule())
     }
 
+    private var isPortraitCompactTopBar: Bool {
+        #if os(iOS)
+        return horizontalSizeClass == .compact && verticalSizeClass == .regular
+        #else
+        return false
+        #endif
+    }
+
+    private var offlineBadge: some View {
+        Label("Офлайн", systemImage: "checkmark.circle.fill")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(ShelfStyle.accent)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var minimizeAndCloseButtons: some View {
+        HStack(spacing: 8) {
+            Button {
+                ShelfHaptics.impact(.light)
+                onMinimize()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.subheadline.weight(.bold))
+                    .frame(width: 36, height: 36)
+            }
+            .buttonStyle(.plain)
+            .shelfGlass(.interactive(nil), in: Circle())
+            .accessibilityLabel("Свернуть плеер")
+
+            Button {
+                ShelfHaptics.impact(.light)
+                onClose()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.subheadline.weight(.bold))
+                    .frame(width: 36, height: 36)
+            }
+            .buttonStyle(.plain)
+            .shelfGlass(.interactive(nil), in: Circle())
+            .accessibilityLabel("Закрыть плеер")
+        }
+    }
+
+    private var rightActionControls: some View {
+        HStack(spacing: 8) {
+            DubSwitcherPill(anime: playback.anime) { dub in
+                playback.switchDub(dub)
+            }
+
+            if playback.isPiPSupported {
+                Button {
+                    ShelfHaptics.impact(.light)
+                    playback.togglePictureInPicture()
+                } label: {
+                    Image(systemName: playback.isPiPActive ? "pip.exit" : "pip.enter")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(.plain)
+                .disabled(!playback.isPiPPossible && !playback.isPiPActive)
+                .shelfGlass(.interactive(nil), in: Circle())
+                .accessibilityLabel("Картинка в картинке")
+            }
+
+            AirPlayRoutePicker()
+                .frame(width: 36, height: 36)
+                .shelfGlass(.interactive(nil), in: Circle())
+                .accessibilityLabel("AirPlay")
+        }
+    }
+
     private var topBar: some View {
         ShelfGlassContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    ShelfHaptics.impact(.light)
-                    onMinimize()
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.subheadline.weight(.bold))
-                        .frame(width: 36, height: 36)
-                }
-                .buttonStyle(.plain)
-                .shelfGlass(.interactive(nil), in: Circle())
-                .accessibilityLabel("Свернуть плеер")
+            if isPortraitCompactTopBar {
+                VStack(alignment: .leading, spacing: 8) {
+                    // Row 1: Controls & full dub pill
+                    HStack(spacing: 8) {
+                        minimizeAndCloseButtons
+                        Spacer(minLength: 6)
+                        rightActionControls
+                    }
 
-                Button {
-                    ShelfHaptics.impact(.light)
-                    onClose()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.subheadline.weight(.bold))
-                        .frame(width: 36, height: 36)
-                }
-                .buttonStyle(.plain)
-                .shelfGlass(.interactive(nil), in: Circle())
-                .accessibilityLabel("Закрыть плеер")
-
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(playback.anime.title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
+                    // Row 2: Full-width readable title, episode name, and single-line offline badge
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(playback.anime.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            if playback.isOffline {
+                                offlineBadge
+                            }
+                        }
                         Text(playback.episode.title)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.8))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
                     }
-                    Spacer(minLength: 0)
-                    if playback.isOffline {
-                        Label("Офлайн", systemImage: "checkmark.circle.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(ShelfStyle.accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }
+            } else {
+                HStack(spacing: 8) {
+                    minimizeAndCloseButtons
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(playback.anime.title)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text(playback.episode.title)
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.8))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        Spacer(minLength: 4)
+                        if playback.isOffline {
+                            offlineBadge
+                        }
                     }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .shelfGlass(.regular, in: Capsule())
+                    .layoutPriority(1)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .shelfGlass(.regular, in: Capsule())
 
-                DubSwitcherPill(anime: playback.anime) { dub in
-                    playback.switchDub(dub)
+                    rightActionControls
                 }
-
-                if playback.isPiPSupported {
-                    Button {
-                        ShelfHaptics.impact(.light)
-                        playback.togglePictureInPicture()
-                    } label: {
-                        Image(systemName: playback.isPiPActive ? "pip.exit" : "pip.enter")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(width: 38, height: 38)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!playback.isPiPPossible && !playback.isPiPActive)
-                    .shelfGlass(.interactive(nil), in: Circle())
-                    .accessibilityLabel("Картинка в картинке")
-                }
-
-                AirPlayRoutePicker()
-                    .frame(width: 38, height: 38)
-                    .shelfGlass(.interactive(nil), in: Circle())
-                    .accessibilityLabel("AirPlay")
             }
         }
         .padding(.horizontal, 14)
