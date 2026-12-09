@@ -249,12 +249,18 @@ final class DownloadManager: NSObject, ObservableObject {
         removeRecords(episodeIDs: Set(obsolete.map(\.id)))
     }
 
-    func runAutoCleanup(now: Date = Date()) {
+    func runAutoCleanup(
+        now: Date = Date(),
+        progress: [String: PlaybackProgress]? = nil,
+        enabled: Bool? = nil
+    ) {
+        let resolvedProgress = progress ?? LibraryStore.shared.progress
+        let resolvedEnabled = enabled ?? LibraryStore.shared.preferences.autoCleanupWatched
         let expired = CleanupPlanner.expiredEpisodeIDs(
             records: records,
-            progress: LibraryStore.shared.progress,
+            progress: resolvedProgress,
             now: now,
-            enabled: LibraryStore.shared.preferences.autoCleanupWatched
+            enabled: resolvedEnabled
         )
         guard !expired.isEmpty else { return }
         removeRecords(episodeIDs: expired)

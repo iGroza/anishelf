@@ -10,6 +10,7 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var preferredDubByAnime: [Int: String] = [:]
     @Published var preferences = Preferences() {
         didSet {
+            guard !isRestoringSnapshot else { return }
             let clamped = min(max(preferences.lookAhead, 1), 200)
             if preferences.lookAhead != clamped {
                 preferences.lookAhead = clamped
@@ -20,7 +21,10 @@ final class LibraryStore: ObservableObject {
                 fillDownloadWindow()
             }
             if !oldValue.autoCleanupWatched && preferences.autoCleanupWatched {
-                DownloadManager.shared.runAutoCleanup()
+                DownloadManager.shared.runAutoCleanup(
+                    progress: progress,
+                    enabled: preferences.autoCleanupWatched
+                )
             }
         }
     }
@@ -28,9 +32,11 @@ final class LibraryStore: ObservableObject {
     @Published var lastChecked: Date?
     @Published var isRefreshing = false
 
+    private let storageName: String
+    private var isRestoringSnapshot = false
     private var syncDebounceTask: Task<Void, Never>?
 
-    private struct Snapshot: Codable {
+    struct Snapshot: Codable {
         var subscriptions: [Subscription]
         var progress: [String: PlaybackProgress]
         var preferences: Preferences
@@ -38,17 +44,26 @@ final class LibraryStore: ObservableObject {
         var preferredDubByAnime: [Int: String]?
     }
 
-    private init() {
-        if let saved = DiskStore.read(Snapshot.self, name: "library.json") {
+    init(storageName: String = "library.json", startICloudSync: Bool = true) {
+        self.storageName = storageName
+        isRestoringSnapshot = true
+        if let saved = DiskStore.read(Snapshot.self, name: storageName) {
+            var restoredPreferences = saved.preferences
+            restoredPreferences.lookAhead = min(max(restoredPreferences.lookAhead, 1), 200)
             subscriptions = saved.subscriptions
             progress = saved.progress
-            preferences = saved.preferences
+            preferences = restoredPreferences
             lastChecked = saved.lastChecked
             preferredDubByAnime = saved.preferredDubByAnime ?? [:]
         }
+        isRestoringSnapshot = false
 
-        ICloudProgressSync.shared.start { [weak self] remote in
-            self?.mergeRemoteProgress(remote)
+        if startICloudSync {
+            Task { @MainActor [weak self] in
+                ICloudProgressSync.shared.start { [weak self] remote in
+                    self?.mergeRemoteProgress(remote)
+                }
+            }
         }
     }
 
@@ -224,7 +239,7 @@ final class LibraryStore: ObservableObject {
                     lastChecked: lastChecked,
                     preferredDubByAnime: preferredDubByAnime
                 ),
-                name: "library.json"
+                name: storageName
             )
         } catch {
             errorMessage = "Не удалось сохранить библиотеку: \(error.localizedDescription)"

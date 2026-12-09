@@ -588,6 +588,54 @@ final class AniShelfTests: XCTestCase {
         XCTAssertNotNil(URLPolicy.remote("https://cloud.kodik-storage.com/useruploads/a/720.mp4:hls:manifest.m3u8", kind: .stream))
     }
 
+    // MARK: - Regression: Launch Crash (Recursive dispatch_once in LibraryStore.init)
+
+    @MainActor
+    func testLibraryStoreInitWithAutoCleanupEnabledDoesNotDeadlockOrClobberSnapshot() throws {
+        let testFile = "library-regression-\(UUID().uuidString).json"
+        let fileURL = DiskStore.directory.appendingPathComponent(testFile)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+
+        let checkedAt = Date(timeIntervalSince1970: 1_796_800_000)
+        let ep = makeEpisode(id: "op-1", ordinal: 1)
+        let anime = makeAnime(id: 10290, episodes: [ep])
+        let snapshot = LibraryStore.Snapshot(
+            subscriptions: [Subscription(anime: anime)],
+            progress: [
+                ep.id: PlaybackProgress(seconds: 600, duration: 1500, completed: false, updatedAt: checkedAt)
+            ],
+            preferences: Preferences(
+                quality: .p1080,
+                allowsCellular: false,
+                lookAhead: 75,
+                autoPlayNext: true,
+                autoSkipIntro: true,
+                autoSkipOutro: false,
+                autoCleanupWatched: true
+            ),
+            lastChecked: checkedAt,
+            preferredDubByAnime: [10290: "kodik-828"]
+        )
+        try DiskStore.write(snapshot, name: testFile)
+
+        // Previously, assigning `preferences = saved.preferences` inside init() fired didSet
+        // -> DownloadManager.shared.runAutoCleanup() -> LibraryStore.shared (recursive dispatch_once trap)
+        // AND called save() before lastChecked & preferredDubByAnime were restored.
+        let store = LibraryStore(storageName: testFile, startICloudSync: false)
+
+        XCTAssertEqual(store.preferences.autoCleanupWatched, true)
+        XCTAssertEqual(store.preferences.lookAhead, 75)
+        XCTAssertEqual(store.preferences.quality, .p1080)
+        XCTAssertEqual(store.lastChecked, checkedAt)
+        XCTAssertEqual(store.preferredDubID(for: 10290), "kodik-828")
+        XCTAssertEqual(store.subscriptions.count, 1)
+
+        // Confirm disk file was NOT clobbered during init()
+        let onDisk = try XCTUnwrap(DiskStore.read(LibraryStore.Snapshot.self, name: testFile))
+        XCTAssertEqual(onDisk.lastChecked, checkedAt)
+        XCTAssertEqual(onDisk.preferredDubByAnime?[10290], "kodik-828")
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")
