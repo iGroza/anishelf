@@ -204,9 +204,23 @@ struct RootView: View {
             selectedTab = .downloads
             iOSTab = .downloads
         case "player":
-            if let anime = try? await AnimeAPI.shared.detail(id: animeID),
-               let first = anime.sortedEpisodes.first {
-                deepLinkPlayer = PlaybackSelection(anime: anime, episode: first)
+            if var anime = try? await AnimeAPI.shared.detail(id: animeID) {
+                if let shikiID = anime.shikimori?.id {
+                    let kodikDubs = await KodikService.shared.fetchDubTracks(shikimoriID: shikiID)
+                    if !kodikDubs.isEmpty {
+                        let baseTrack = DubTrack(id: "aniliberty-default", title: "AniLibria", source: "AniLiberty", episodes: anime.sortedEpisodes)
+                        anime.dubs = [baseTrack] + kodikDubs
+                    }
+                }
+                if let dubIdx = args.firstIndex(of: "-anishelf-select-dub"), dubIdx + 1 < args.count {
+                    let targetDub = args[dubIdx + 1]
+                    if let matched = anime.availableDubs.first(where: { $0.title.localizedCaseInsensitiveContains(targetDub) }) {
+                        library.setPreferredDub(matched.id, for: anime.id)
+                    }
+                }
+                if let first = library.resolvedDub(for: anime).sortedEpisodes.first {
+                    deepLinkPlayer = PlaybackSelection(anime: anime, episode: first)
+                }
             }
         case "demo-tour":
             selectedTab = .catalog

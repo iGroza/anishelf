@@ -21,6 +21,32 @@ struct AnimeGenre: Codable, Hashable, Identifiable {
     var name: String
 }
 
+struct ShikimoriInfo: Codable, Hashable {
+    var id: Int?
+}
+
+struct KodikEpisodeRef: Codable, Hashable {
+    var mediaID: String
+    var mediaHash: String
+    var mediaType: String
+    var episodeNumber: Int
+    var translationID: String
+}
+
+struct DubTrack: Codable, Identifiable, Hashable {
+    let id: String
+    var title: String
+    var source: String
+    var episodes: [Episode]
+
+    var sortedEpisodes: [Episode] {
+        var ids = Set<String>()
+        return episodes
+            .filter { $0.ordinal.isFinite && $0.ordinal >= 0 && $0.ordinal < 100_000 && ids.insert($0.id).inserted }
+            .sorted { $0.ordinal == $1.ordinal ? $0.id < $1.id : $0.ordinal < $1.ordinal }
+    }
+}
+
 struct Anime: Codable, Identifiable, Hashable {
     let id: Int
     var name: AnimeName
@@ -28,10 +54,12 @@ struct Anime: Codable, Identifiable, Hashable {
     var description: String?
     var year: Int?
     var episodes: [Episode]?
+    var dubs: [DubTrack]?
     var episodesTotal: Int?
     var isOngoing: Bool?
     var publishDay: PublishDay?
     var genres: [AnimeGenre]?
+    var shikimori: ShikimoriInfo?
 
     var title: String { name.main }
 
@@ -46,6 +74,28 @@ struct Anime: Codable, Identifiable, Hashable {
         return (episodes ?? [])
             .filter { $0.ordinal.isFinite && $0.ordinal >= 0 && $0.ordinal < 100_000 && ids.insert($0.id).inserted }
             .sorted { $0.ordinal == $1.ordinal ? $0.id < $1.id : $0.ordinal < $1.ordinal }
+    }
+
+    var availableDubs: [DubTrack] {
+        if let dubs, !dubs.isEmpty {
+            return dubs
+        }
+        return [
+            DubTrack(
+                id: "aniliberty-default",
+                title: "AniLibria",
+                source: "AniLiberty",
+                episodes: sortedEpisodes
+            )
+        ]
+    }
+
+    func resolvedDub(preferredID: String?) -> DubTrack {
+        let tracks = availableDubs
+        if let preferredID, let matched = tracks.first(where: { $0.id == preferredID }) {
+            return matched
+        }
+        return tracks[0]
     }
 }
 
@@ -77,6 +127,11 @@ struct Episode: Codable, Identifiable, Hashable {
     var opening: SkipInterval?
     var ending: SkipInterval?
     var duration: Int?
+    var kodik: KodikEpisodeRef?
+
+    var isStreamable: Bool {
+        kodik != nil || streamURL(quality: .p720) != nil
+    }
 
     var safeDuration: Int? {
         guard let duration, duration > 0, duration <= 86_400 else { return nil }
@@ -134,7 +189,11 @@ enum URLPolicy {
 
     private static let apiExactHosts: Set<String> = [
         "aniliberty.top",
-        "api.aniliberty.top"
+        "api.aniliberty.top",
+        "kodik-add.com",
+        "kodik-api.com",
+        "kodikplayer.com",
+        "kodik.info"
     ]
 
     private static let posterExactHosts: Set<String> = [
@@ -158,7 +217,11 @@ enum URLPolicy {
         "anilibria.top",
         "anilibria.tv",
         "anilibria.wtf",
-        "libria.fun"
+        "libria.fun",
+        "kodik-storage.com",
+        "solodcdn.com",
+        "kodik-cdn.com",
+        "kodikplayer.com"
     ]
 
     private static let streamAllowedSuffixes: [String] = [
@@ -166,7 +229,11 @@ enum URLPolicy {
         ".aniliberty.top",
         ".anilibria.top",
         ".anilibria.tv",
-        ".anilibria.wtf"
+        ".anilibria.wtf",
+        ".kodik-storage.com",
+        ".solodcdn.com",
+        ".kodik-cdn.com",
+        ".kodikplayer.com"
     ]
 
     static func remote(_ string: String?, kind: ResourceKind = .stream) -> URL? {

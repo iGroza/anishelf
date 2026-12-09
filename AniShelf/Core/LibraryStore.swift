@@ -7,6 +7,7 @@ final class LibraryStore: ObservableObject {
 
     @Published private(set) var subscriptions: [Subscription] = []
     @Published private(set) var progress: [String: PlaybackProgress] = [:]
+    @Published private(set) var preferredDubByAnime: [Int: String] = [:]
     @Published var preferences = Preferences() {
         didSet {
             let clamped = min(max(preferences.lookAhead, 1), 200)
@@ -34,6 +35,7 @@ final class LibraryStore: ObservableObject {
         var progress: [String: PlaybackProgress]
         var preferences: Preferences
         var lastChecked: Date?
+        var preferredDubByAnime: [Int: String]?
     }
 
     private init() {
@@ -42,6 +44,7 @@ final class LibraryStore: ObservableObject {
             progress = saved.progress
             preferences = saved.preferences
             lastChecked = saved.lastChecked
+            preferredDubByAnime = saved.preferredDubByAnime ?? [:]
         }
 
         ICloudProgressSync.shared.start { [weak self] remote in
@@ -77,6 +80,19 @@ final class LibraryStore: ObservableObject {
 
     func progressFor(_ episode: Episode) -> PlaybackProgress? {
         progress[episode.id]
+    }
+
+    func preferredDubID(for animeID: Int) -> String? {
+        preferredDubByAnime[animeID]
+    }
+
+    func setPreferredDub(_ dubID: String, for animeID: Int) {
+        preferredDubByAnime[animeID] = dubID
+        save()
+    }
+
+    func resolvedDub(for anime: Anime) -> DubTrack {
+        anime.resolvedDub(preferredID: preferredDubByAnime[anime.id])
     }
 
     func record(episodeID: String, seconds: Double, duration: Double, completed: Bool = false) {
@@ -205,7 +221,8 @@ final class LibraryStore: ObservableObject {
                     subscriptions: subscriptions,
                     progress: progress,
                     preferences: preferences,
-                    lastChecked: lastChecked
+                    lastChecked: lastChecked,
+                    preferredDubByAnime: preferredDubByAnime
                 ),
                 name: "library.json"
             )
