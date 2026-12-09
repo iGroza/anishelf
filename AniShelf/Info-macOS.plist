@@ -26,7 +26,7 @@
 	<true/>
 	<key>NSUbiquitousContainers</key>
 	<dict>
-		<key>iCloud.$(CFBundleIdentifier)</key>
+		<key>iCloud.io.igroza.anishelf</key>
 		<dict>
 			<key>NSUbiquitousContainerIsDocumentScopePublic</key>
 			<false/>

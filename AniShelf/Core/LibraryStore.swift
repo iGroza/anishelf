@@ -12,7 +12,14 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var episodeSkipOverrides: [String: CustomSkipOverride] = [:]
     @Published private(set) var dubSkipOverrides: [String: CustomSkipOverride] = [:]
     @Published private(set) var mutedNotificationAnimeIDs: Set<Int> = []
-    @Published private(set) var watchHistory: [WatchHistoryEntry] = []
+    @Published private(set) var watchHistory: [WatchHistoryEntry] = [] {
+        didSet {
+            if !isRestoringSnapshot {
+                rebuildGroupedWatchHistory()
+            }
+        }
+    }
+    @Published private(set) var groupedWatchHistory: [WatchHistoryDayGroup] = []
     @Published private(set) var bookmarks: [EpisodeBookmark] = []
     @Published private(set) var protectedDownloadAnimeIDs: Set<String> = []
 
@@ -32,6 +39,9 @@ final class LibraryStore: ObservableObject {
             }
             L10n.currentLanguage = preferences.language
             ShelfStyle.currentTheme = preferences.accentTheme
+            if oldValue.language != preferences.language {
+                rebuildGroupedWatchHistory()
+            }
             save()
             if oldValue.lookAhead != preferences.lookAhead {
                 scheduleFillDownloadWindow()
@@ -106,6 +116,7 @@ final class LibraryStore: ObservableObject {
         L10n.currentLanguage = preferences.language
         ShelfStyle.currentTheme = preferences.accentTheme
         isRestoringSnapshot = false
+        rebuildGroupedWatchHistory()
 
         if startICloudSync {
             Task { @MainActor [weak self] in
@@ -113,6 +124,46 @@ final class LibraryStore: ObservableObject {
                     self?.mergeRemoteState(remote)
                 }
             }
+        }
+    }
+
+    func rebuildGroupedWatchHistory(calendar: Calendar = .autoupdatingCurrent) {
+        guard !watchHistory.isEmpty else {
+            if !groupedWatchHistory.isEmpty {
+                groupedWatchHistory = []
+            }
+            return
+        }
+        let locale = preferences.language.locale
+        var byDayStart: [Date: [WatchHistoryEntry]] = [:]
+        var orderedDays: [Date] = []
+        orderedDays.reserveCapacity(16)
+
+        for entry in watchHistory {
+            let dayStart = calendar.startOfDay(for: entry.watchedAt)
+            if byDayStart[dayStart] == nil {
+                orderedDays.append(dayStart)
+            }
+            byDayStart[dayStart, default: []].append(entry)
+        }
+
+        let groups = orderedDays.map { day -> WatchHistoryDayGroup in
+            let title: String
+            if calendar.isDateInToday(day) {
+                title = L10n.t("Сегодня", "Today")
+            } else if calendar.isDateInYesterday(day) {
+                title = L10n.t("Вчера", "Yesterday")
+            } else {
+                title = WatchTimestampFormatter.mediumDay(day, locale: locale, calendar: calendar)
+            }
+            return WatchHistoryDayGroup(
+                id: "\(day.timeIntervalSince1970)",
+                title: title,
+                entries: byDayStart[day] ?? []
+            )
+        }
+        if groupedWatchHistory != groups {
+            groupedWatchHistory = groups
         }
     }
 
@@ -279,7 +330,8 @@ final class LibraryStore: ObservableObject {
         episode: Episode,
         dubName: String?,
         positionSeconds: Double,
-        note: String? = nil
+        note: String? = nil,
+        thumbnailData: Data? = nil
     ) -> EpisodeBookmark {
         let now = Date()
         let cleanedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -293,6 +345,7 @@ final class LibraryStore: ObservableObject {
             dubName: dubName,
             positionSeconds: positionSeconds,
             note: (cleanedNote?.isEmpty == false) ? cleanedNote : nil,
+            thumbnailData: thumbnailData,
             createdAt: now,
             updatedAt: now
         )
@@ -301,6 +354,15 @@ final class LibraryStore: ObservableObject {
         save()
         scheduleICloudSync()
         return bookmark
+    }
+
+    func updateBookmarkThumbnail(id: String, thumbnailData: Data) {
+        guard !thumbnailData.isEmpty,
+              let index = bookmarks.firstIndex(where: { $0.id == id }) else { return }
+        bookmarks[index].thumbnailData = thumbnailData
+        bookmarks[index].updatedAt = Date()
+        save()
+        scheduleICloudSync()
     }
 
     func updateBookmarkNote(id: String, note: String?) {

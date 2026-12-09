@@ -1,6 +1,9 @@
 import AVKit
+import CoreImage
+import ImageIO
 import MediaPlayer
 import SwiftUI
+import UniformTypeIdentifiers
 #if os(iOS)
 import AVFAudio
 import UIKit
@@ -86,6 +89,7 @@ final class PlaybackController: NSObject, ObservableObject {
     private var itemStatusObservation: NSKeyValueObservation?
     private var likelyToKeepUpObservation: NSKeyValueObservation?
     private var rateObservation: NSKeyValueObservation?
+    private var videoOutput: AVPlayerItemVideoOutput?
     private var lastSaved = Date.distantPast
     private var generation = UUID()
     private var activeSeekToken: UUID?
@@ -525,6 +529,11 @@ final class PlaybackController: NSObject, ObservableObject {
         let item = AVPlayerItem(url: url)
         item.preferredForwardBufferDuration = 15
         item.audioTimePitchAlgorithm = .timeDomain
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+        ])
+        item.add(output)
+        videoOutput = output
         player.defaultRate = rate
         player.replaceCurrentItem(with: item)
 
@@ -1193,7 +1202,7 @@ final class PlaybackController: NSObject, ObservableObject {
     func saveBookmark(note: String? = nil) {
         let pos = displayTime
         let dubName = LibraryStore.shared.resolvedDub(for: anime).title
-        LibraryStore.shared.addBookmark(
+        let saved = LibraryStore.shared.addBookmark(
             anime: anime,
             episode: episode,
             dubName: dubName,
@@ -1204,6 +1213,78 @@ final class PlaybackController: NSObject, ObservableObject {
         let ts = String(format: "%d:%02d", total / 60, total % 60)
         ShelfHaptics.success()
         showFeedback(L10n.t("Закладка · \(ts)", "Bookmark saved · \(ts)"))
+
+        let currentItem = player.currentItem
+        let itemTime = currentItem?.currentTime() ?? CMTime(seconds: pos, preferredTimescale: 600)
+        let capturedBuffer: CVPixelBuffer? = {
+            guard let videoOutput else { return nil }
+            if videoOutput.hasNewPixelBuffer(forItemTime: itemTime) {
+                return videoOutput.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil)
+            }
+            return videoOutput.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil)
+        }()
+        let fallbackAsset = currentItem?.asset
+        let bookmarkID = saved.id
+
+        Task.detached(priority: .userInitiated) {
+            let jpegData = await Self.encodeBookmarkThumbnail(
+                pixelBuffer: capturedBuffer,
+                fallbackAsset: fallbackAsset,
+                at: itemTime
+            )
+            guard let jpegData else { return }
+            await MainActor.run {
+                LibraryStore.shared.updateBookmarkThumbnail(id: bookmarkID, thumbnailData: jpegData)
+            }
+        }
+    }
+
+    private nonisolated static let thumbnailCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    private nonisolated static func encodeBookmarkThumbnail(
+        pixelBuffer: CVPixelBuffer?,
+        fallbackAsset: AVAsset?,
+        at time: CMTime
+    ) async -> Data? {
+        if let pixelBuffer {
+            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+            let extent = ciImage.extent
+            guard extent.width > 0, extent.height > 0 else { return nil }
+            let scale = min(1.0, 320.0 / extent.width)
+            let scaled = scale < 1.0
+                ? ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                : ciImage
+            guard let cgImage = thumbnailCIContext.createCGImage(scaled, from: scaled.extent) else {
+                return nil
+            }
+            return encodeJPEG(cgImage: cgImage, quality: 0.62)
+        }
+
+        if let fallbackAsset {
+            let generator = AVAssetImageGenerator(asset: fallbackAsset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 320, height: 180)
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+            if let result = try? await generator.image(at: time) {
+                return encodeJPEG(cgImage: result.image, quality: 0.62)
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func encodeJPEG(cgImage: CGImage, quality: CGFloat) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            data,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else { return nil }
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest), data.length > 0 else { return nil }
+        return data as Data
     }
 
     func showFeedback(_ message: String) {
@@ -1278,6 +1359,7 @@ final class PlaybackController: NSObject, ObservableObject {
         itemStatusObservation = nil
         likelyToKeepUpObservation = nil
         rateObservation = nil
+        videoOutput = nil
     }
 
     // MARK: - Now Playing & Remote Commands

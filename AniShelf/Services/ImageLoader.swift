@@ -24,13 +24,13 @@ extension Image {
 actor ImageLoader {
     static let shared = ImageLoader()
 
-    private let memoryCache = NSCache<NSString, PlatformImage>()
+    nonisolated private let memoryCache = NSCache<NSString, PlatformImage>()
     private let session: URLSession
-    private var inFlight: [URL: Task<PlatformImage?, Never>] = [:]
+    private var inFlight: [String: Task<PlatformImage?, Never>] = [:]
 
     private let maxImageBytes = 5 * 1024 * 1024
     private let maxDiskCacheBytes: Int64 = 100 * 1024 * 1024
-    private let maxPixelDimension: CGFloat = 900
+    private let defaultMaxPixelDimension: CGFloat = 480
 
     init() {
         memoryCache.countLimit = 120
@@ -64,43 +64,64 @@ actor ImageLoader {
         memoryCache.removeAllObjects()
     }
 
-    func cachedImage(for url: URL) -> PlatformImage? {
-        memoryCache.object(forKey: url.absoluteString as NSString)
+    nonisolated private func cacheKeyString(for url: URL, maxPixelSize: CGFloat) -> String {
+        let bucket = max(64, Int(maxPixelSize.rounded()))
+        return "\(url.absoluteString)#\(bucket)"
     }
 
-    func load(url: URL) async -> PlatformImage? {
+    nonisolated func cachedImageSync(for url: URL, maxPixelSize: CGFloat = 480) -> PlatformImage? {
+        guard let allowedURL = URLPolicy.remote(url.absoluteString, kind: .poster) else {
+            return nil
+        }
+        return memoryCache.object(forKey: cacheKeyString(for: allowedURL, maxPixelSize: maxPixelSize) as NSString)
+    }
+
+    func cachedImage(for url: URL, maxPixelSize: CGFloat = 480) -> PlatformImage? {
+        cachedImageSync(for: url, maxPixelSize: maxPixelSize)
+    }
+
+    func load(url: URL, maxPixelSize: CGFloat = 480) async -> PlatformImage? {
         guard let allowedURL = URLPolicy.remote(url.absoluteString, kind: .poster) else {
             return nil
         }
 
-        let cacheKey = allowedURL.absoluteString as NSString
+        let resolvedPixelSize = max(64, min(maxPixelSize, 900))
+        let keyString = cacheKeyString(for: allowedURL, maxPixelSize: resolvedPixelSize)
+        let cacheKey = keyString as NSString
         if let hit = memoryCache.object(forKey: cacheKey) {
             return hit
         }
 
-        if let existing = inFlight[allowedURL] {
+        if let existing = inFlight[keyString] {
             return await existing.value
         }
 
         let task = Task<PlatformImage?, Never> {
-            if let diskImage = readFromDisk(for: allowedURL) {
-                cacheInMemory(diskImage, key: cacheKey)
+            let diskURL = self.diskFileURL(for: allowedURL)
+            let maxBytes = self.maxImageBytes
+            if let diskImage = await Task.detached(priority: .userInitiated, operation: {
+                Self.readAndDecodeFromDisk(fileURL: diskURL, maxBytes: maxBytes, maxPixelSize: resolvedPixelSize)
+            }).value {
+                self.cacheInMemory(diskImage, key: cacheKey)
                 return diskImage
             }
 
-            guard let data = await fetchBoundedImageData(from: allowedURL),
-                  let image = decodeDownsampledImage(from: data) else {
+            guard let data = await self.fetchBoundedImageData(from: allowedURL) else {
                 return nil
             }
+            let image = await Task.detached(priority: .userInitiated, operation: {
+                Self.decodeDownsampledImage(from: data, maxPixelSize: resolvedPixelSize)
+            }).value
+            guard let image else { return nil }
 
-            writeToDisk(data: data, for: allowedURL)
-            cacheInMemory(image, key: cacheKey)
+            self.writeToDisk(data: data, for: allowedURL)
+            self.cacheInMemory(image, key: cacheKey)
             return image
         }
 
-        inFlight[allowedURL] = task
+        inFlight[keyString] = task
         let result = await task.value
-        inFlight[allowedURL] = nil
+        inFlight[keyString] = nil
         return result
     }
 
@@ -137,7 +158,7 @@ actor ImageLoader {
         }
     }
 
-    private func decodeDownsampledImage(from data: Data) -> PlatformImage? {
+    nonisolated static func decodeDownsampledImage(from data: Data, maxPixelSize: CGFloat) -> PlatformImage? {
         let options: [CFString: Any] = [
             kCGImageSourceShouldCache: false
         ]
@@ -148,7 +169,7 @@ actor ImageLoader {
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelDimension
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
         ]
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
             return nil
@@ -158,6 +179,21 @@ actor ImageLoader {
         #elseif os(macOS)
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         #endif
+    }
+
+    nonisolated private static func readAndDecodeFromDisk(
+        fileURL: URL,
+        maxBytes: Int,
+        maxPixelSize: CGFloat
+    ) -> PlatformImage? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let size = attributes[.size] as? NSNumber,
+              size.intValue <= maxBytes,
+              let data = try? Data(contentsOf: fileURL) else {
+            return nil
+        }
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+        return decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize)
     }
 
     private func cacheInMemory(_ image: PlatformImage, key: NSString) {
@@ -173,18 +209,6 @@ actor ImageLoader {
         let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
         let name = digest.map { String(format: "%02x", $0) }.joined()
         return DiskStore.posterCacheDirectory.appendingPathComponent(name)
-    }
-
-    private func readFromDisk(for url: URL) -> PlatformImage? {
-        let fileURL = diskFileURL(for: url)
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
-              let size = attributes[.size] as? NSNumber,
-              size.intValue <= maxImageBytes,
-              let data = try? Data(contentsOf: fileURL) else {
-            return nil
-        }
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
-        return decodeDownsampledImage(from: data)
     }
 
     private func writeToDisk(data: Data, for url: URL) {

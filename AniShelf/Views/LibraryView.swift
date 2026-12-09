@@ -139,54 +139,9 @@ struct LibraryView: View {
         .playerPresentation(selection: $selection)
     }
 
-    private struct HistoryDayGroup: Identifiable {
-        let id: String
-        let title: String
-        let entries: [WatchHistoryEntry]
-    }
-
-    private var groupedHistory: [HistoryDayGroup] {
-        let cal = Calendar.current
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = library.preferences.language.locale
-        dateFormatter.dateStyle = .medium
-        dateFormatter.timeStyle = .none
-
-        var groups: [HistoryDayGroup] = []
-        var byDayStart: [Date: [WatchHistoryEntry]] = [:]
-        var orderedDays: [Date] = []
-
-        for entry in library.watchHistory {
-            let dayStart = cal.startOfDay(for: entry.watchedAt)
-            if byDayStart[dayStart] == nil {
-                orderedDays.append(dayStart)
-            }
-            byDayStart[dayStart, default: []].append(entry)
-        }
-
-        for day in orderedDays {
-            let title: String
-            if cal.isDateInToday(day) {
-                title = L10n.t("Сегодня", "Today")
-            } else if cal.isDateInYesterday(day) {
-                title = L10n.t("Вчера", "Yesterday")
-            } else {
-                title = dateFormatter.string(from: day)
-            }
-            groups.append(
-                HistoryDayGroup(
-                    id: "\(day.timeIntervalSince1970)",
-                    title: title,
-                    entries: byDayStart[day] ?? []
-                )
-            )
-        }
-        return groups
-    }
-
     @ViewBuilder
     private var historyContent: some View {
-        if library.watchHistory.isEmpty {
+        if library.groupedWatchHistory.isEmpty {
             ContentUnavailableView(
                 L10n.t("История пуста", "No Watch History"),
                 systemImage: "clock.arrow.circlepath",
@@ -196,7 +151,7 @@ struct LibraryView: View {
                 ))
             )
         } else {
-            VStack(alignment: .leading, spacing: 20) {
+            LazyVStack(alignment: .leading, spacing: 18) {
                 HStack {
                     Text(L10n.t("История просмотра", "Watch History"))
                         .font(.title3.bold())
@@ -210,91 +165,30 @@ struct LibraryView: View {
                     .shelfGlassButton()
                 }
 
-                ForEach(groupedHistory) { group in
-                    VStack(alignment: .leading, spacing: 10) {
+                ForEach(library.groupedWatchHistory) { group in
+                    Section {
+                        ForEach(group.entries) { entry in
+                            WatchHistoryRow(
+                                entry: entry,
+                                formattedTime: WatchTimestampFormatter.shortTime(entry.watchedAt),
+                                positionText: "\(formatHistoryTime(entry.positionSeconds)) / \(formatHistoryTime(entry.durationSeconds))",
+                                onTap: {
+                                    ShelfHaptics.impact(.light)
+                                    Task { await openFromHistory(entry) }
+                                },
+                                onDelete: {
+                                    ShelfHaptics.impact(.light)
+                                    library.removeHistoryEntry(id: entry.id)
+                                }
+                            )
+                            .equatable()
+                        }
+                    } header: {
                         Text(group.title)
                             .font(.headline)
-                        ForEach(group.entries) { entry in
-                            historyRow(entry)
-                        }
+                            .padding(.top, 4)
                     }
                 }
-            }
-        }
-    }
-
-    private func historyRow(_ entry: WatchHistoryEntry) -> some View {
-        Button {
-            ShelfHaptics.impact(.light)
-            Task { await openFromHistory(entry) }
-        } label: {
-            HStack(spacing: 12) {
-                PosterView(url: entry.posterURL)
-                    .frame(width: 50, height: 70)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
-                    )
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(entry.animeTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-
-                    let epOrd = Episode.formatOrdinal(entry.episodeNumber)
-                    let epLine = entry.episodeTitle.isEmpty
-                        ? "\(L10n.t("Серия", "Episode")) \(epOrd)"
-                        : "\(L10n.t("Серия", "Episode")) \(epOrd) · \(entry.episodeTitle)"
-                    Text(epLine)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.8))
-                        .lineLimit(1)
-
-                    HStack(spacing: 6) {
-                        if let dubName = entry.dubName, !dubName.isEmpty {
-                            Text(dubName)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(ShelfStyle.accent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .shelfGlass(.clear, in: Capsule())
-                        }
-                        Text("\(formatHistoryTime(entry.positionSeconds)) / \(formatHistoryTime(entry.durationSeconds))")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        Text(entry.watchedAt.formatted(date: .omitted, time: .shortened))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-
-                    ProgressView(value: entry.progressFraction)
-                        .tint(ShelfStyle.accent)
-                }
-
-                Image(systemName: "play.fill")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
-                    .shelfGlass(.interactive(ShelfStyle.accent), in: Circle())
-            }
-            .padding(12)
-            .background(ShelfStyle.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button(role: .destructive) {
-                ShelfHaptics.impact(.light)
-                library.removeHistoryEntry(id: entry.id)
-            } label: {
-                Label(L10n.t("Удалить из истории", "Delete from History"), systemImage: "trash")
             }
         }
     }
@@ -556,5 +450,91 @@ struct LibraryView: View {
         await library.refreshSubscriptions()
         await downloads.reconcile()
         await loadAiringSchedule(forceRefresh: true)
+    }
+}
+
+private struct WatchHistoryRow: View, Equatable {
+    let entry: WatchHistoryEntry
+    let formattedTime: String
+    let positionText: String
+    let onTap: () -> Void
+    let onDelete: () -> Void
+
+    static func == (lhs: WatchHistoryRow, rhs: WatchHistoryRow) -> Bool {
+        lhs.entry == rhs.entry
+            && lhs.formattedTime == rhs.formattedTime
+            && lhs.positionText == rhs.positionText
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 12) {
+                PosterView(url: entry.posterURL, maxPixelSize: 180)
+                    .frame(width: 50, height: 70)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                    )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(entry.animeTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    let epOrd = Episode.formatOrdinal(entry.episodeNumber)
+                    let epLine = entry.episodeTitle.isEmpty
+                        ? "\(L10n.t("Серия", "Episode")) \(epOrd)"
+                        : "\(L10n.t("Серия", "Episode")) \(epOrd) · \(entry.episodeTitle)"
+                    Text(epLine)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        if let dubName = entry.dubName, !dubName.isEmpty {
+                            Text(dubName)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(ShelfStyle.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(ShelfStyle.accent.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().strokeBorder(ShelfStyle.accent.opacity(0.28), lineWidth: 0.5))
+                        }
+                        Text(positionText)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Text(formattedTime)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    ProgressView(value: entry.progressFraction)
+                        .tint(ShelfStyle.accent)
+                }
+
+                Image(systemName: "play.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(ShelfStyle.accent.opacity(0.26), in: Circle())
+                    .overlay(Circle().strokeBorder(ShelfStyle.accent.opacity(0.55), lineWidth: 0.75))
+            }
+            .padding(12)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button(role: .destructive, action: onDelete) {
+                Label(L10n.t("Удалить из истории", "Delete from History"), systemImage: "trash")
+            }
+        }
     }
 }

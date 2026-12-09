@@ -508,7 +508,8 @@ struct EpisodePickerRow: View {
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 2)
-                                    .shelfGlass(.clear, in: Capsule())
+                                    .background(Color.white.opacity(0.08), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5))
                                 }
                             }
                         }
@@ -531,7 +532,8 @@ struct EpisodePickerRow: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.orange)
                         .frame(width: 34, height: 34)
-                        .shelfGlass(.clear, in: Circle())
+                        .background(Color.orange.opacity(0.14), in: Circle())
+                        .overlay(Circle().strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.5))
                 }
                 .buttonStyle(.plain)
                 .help("Загрузка не удалась — нажмите, чтобы повторить")
@@ -573,7 +575,8 @@ struct EpisodePickerRow: View {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
                     .frame(width: 34, height: 34)
-                    .shelfGlass(.interactive(nil), in: Circle())
+                    .background(Color.white.opacity(0.07), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Действия: \(episode.title)")

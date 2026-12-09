@@ -1980,6 +1980,90 @@ final class AniShelfTests: XCTestCase {
         controller.stop(force: true)
     }
 
+    // MARK: - BRAIN-NOTE-38: iCloud Empty-Device Guard, Explicit Container Key & Scroll Perf
+
+    func testICloudEmptyLocalStateNeverWritesFileOrOverwritesCloudData() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anishelf-icloud-guard-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let targetURL = dir.appendingPathComponent("AniShelfProgress.json")
+        let emptyLocal = ICloudSyncState()
+        XCTAssertTrue(emptyLocal.isEmpty)
+
+        // Case 1: Fresh empty device with no cloud file -> MUST NOT create an empty file on disk
+        let pulledEmpty = try ICloudProgressSync.coordinatedMergeAndWrite(
+            at: targetURL,
+            localState: emptyLocal,
+            maxBytes: 10 * 1024 * 1024
+        )
+        XCTAssertTrue(pulledEmpty.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: targetURL.path), "Empty local state must never create an empty iCloud file")
+
+        // Case 2: Cloud has non-empty v1 legacy progress -> empty device pulls it WITHOUT rewriting or wiping cloud file
+        let legacyProgress = [
+            "ep-101": PlaybackProgress(seconds: 640, duration: 1440, completed: false, updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        ]
+        let rawCloudData = try JSONEncoder().encode(legacyProgress)
+        try rawCloudData.write(to: targetURL, options: [.atomic])
+
+        let pulledFromCloud = try ICloudProgressSync.coordinatedMergeAndWrite(
+            at: targetURL,
+            localState: emptyLocal,
+            maxBytes: 10 * 1024 * 1024
+        )
+        XCTAssertEqual(pulledFromCloud.progress["ep-101"]?.seconds, 640)
+        // Verify file on disk was NOT overwritten by empty device
+        let diskDataAfter = try Data(contentsOf: targetURL)
+        XCTAssertEqual(diskDataAfter, rawCloudData, "Empty local device must perform read-only pull without rewriting cloud file")
+    }
+
+    func testInfoPlistHasExplicitICloudContainerKey() {
+        let containers = Bundle.main.infoDictionary?["NSUbiquitousContainers"] as? [String: Any]
+        XCTAssertNotNil(containers?["iCloud.io.igroza.anishelf"], "NSUbiquitousContainers must declare explicit iCloud.io.igroza.anishelf key")
+        XCTAssertNil(containers?["iCloud.$(CFBundleIdentifier)"], "NSUbiquitousContainers must not contain unexpanded $(CFBundleIdentifier) key")
+    }
+
+    @MainActor
+    func testRatingsStoreCoalescesBatchUpdates() {
+        let store = RatingsStore()
+        let s1 = AnimeRatingsSummary.from(mal: 8.8)
+        let s2 = AnimeRatingsSummary.from(mal: 9.1)
+
+        store.enqueueUpdate(animeID: 1, summary: s1)
+        store.enqueueUpdate(animeID: 2, summary: s2)
+        // Still buffered before 250ms debounce fires
+        XCTAssertTrue(store.summaries.isEmpty)
+
+        store.flushPendingUpdates()
+        XCTAssertEqual(store.summaries[1], s1)
+        XCTAssertEqual(store.summaries[2], s2)
+    }
+
+    func testBookmarkThumbnailDataRoundTripsAndMergesViaICloud() throws {
+        let sampleJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9])
+        let bookmark = EpisodeBookmark(
+            id: "bm-thumb-1",
+            animeID: "42",
+            animeTitle: "One Piece",
+            episodeID: "ep-1",
+            episodeNumber: 1,
+            positionSeconds: 312,
+            note: "Epic moment",
+            thumbnailData: sampleJPEG
+        )
+
+        let encoded = try JSONEncoder().encode(bookmark)
+        let decoded = try JSONDecoder().decode(EpisodeBookmark.self, from: encoded)
+        XCTAssertEqual(decoded.thumbnailData, sampleJPEG)
+
+        let local = ICloudSyncState()
+        let remote = ICloudSyncState(bookmarks: [bookmark])
+        let merged = CloudStateMerger.merge(local: local, remote: remote)
+        XCTAssertEqual(merged.bookmarks.first?.thumbnailData, sampleJPEG)
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

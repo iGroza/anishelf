@@ -472,51 +472,89 @@ private struct ContinueWatchingAccessory: View {
 
 struct PosterView: View {
     let url: URL?
+    var maxPixelSize: CGFloat = 480
     @State private var image: PlatformImage?
 
+    init(url: URL?, maxPixelSize: CGFloat = 480) {
+        self.url = url
+        self.maxPixelSize = maxPixelSize
+        if let url {
+            _image = State(initialValue: ImageLoader.shared.cachedImageSync(for: url, maxPixelSize: maxPixelSize))
+        } else {
+            _image = State(initialValue: nil)
+        }
+    }
+
     var body: some View {
-        GeometryReader { geometry in
-            ZStack {
-                ShelfStyle.card
+        Rectangle()
+            .fill(ShelfStyle.card)
+            .overlay {
                 if let image {
                     Image(platformImage: image)
                         .resizable()
                         .scaledToFill()
                 } else {
                     Image(systemName: "play.rectangle.fill")
-                        .font(.title)
+                        .font(.title3)
                         .foregroundStyle(ShelfStyle.accent.opacity(0.45))
                 }
             }
-            .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
+            .task(id: url) {
+                guard let url else {
+                    image = nil
+                    return
+                }
+                if let cached = ImageLoader.shared.cachedImageSync(for: url, maxPixelSize: maxPixelSize) {
+                    if image == nil {
+                        image = cached
+                    }
+                    return
+                }
+                let loaded = await ImageLoader.shared.load(url: url, maxPixelSize: maxPixelSize)
+                if !Task.isCancelled {
+                    image = loaded
+                }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+private struct AnimeCardRatingBadge: View {
+    let anime: Anime
+    @EnvironmentObject private var ratings: RatingsStore
+
+    var body: some View {
+        Group {
+            if let avg = ratings.summaries[anime.id]?.formattedAverage {
+                HStack(spacing: 3) {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.yellow)
+                    Text(avg)
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Color.black.opacity(0.62), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
+                .padding(8)
+            }
         }
-        .task(id: url) {
-            guard let url else {
-                image = nil
-                return
-            }
-            if let cached = await ImageLoader.shared.cachedImage(for: url) {
-                image = cached
-                return
-            }
-            let loaded = await ImageLoader.shared.load(url: url)
-            if !Task.isCancelled {
-                image = loaded
-            }
+        .onAppear {
+            ratings.loadIfNeeded(for: anime)
         }
-        .accessibilityHidden(true)
     }
 }
 
 struct AnimeCard: View {
     let anime: Anime
     var scheduleBadge: String? = nil
-    @EnvironmentObject private var ratings: RatingsStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            PosterView(url: anime.posterURL)
+            PosterView(url: anime.posterURL, maxPixelSize: 420)
                 .aspectRatio(0.69, contentMode: .fit)
                 .overlay(alignment: .bottom) {
                     LinearGradient(
@@ -539,25 +577,13 @@ struct AnimeCard: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
-                            .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
+                            .background(ShelfStyle.accent.opacity(0.85), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.5))
                             .padding(9)
                     }
                 }
                 .overlay(alignment: .topTrailing) {
-                    if let avg = ratings.summaries[anime.id]?.formattedAverage {
-                        HStack(spacing: 3) {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(.yellow)
-                            Text(avg)
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .shelfGlass(.regular, in: Capsule())
-                        .padding(8)
-                    }
+                    AnimeCardRatingBadge(anime: anime)
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if let year = anime.year {
@@ -566,7 +592,8 @@ struct AnimeCard: View {
                             .foregroundStyle(.white.opacity(0.92))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .shelfGlass(.clear, in: Capsule())
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
                             .padding(8)
                     }
                 }
@@ -583,14 +610,12 @@ struct AnimeCard: View {
                     .lineLimit(1)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .shelfGlass(.clear, in: Capsule())
+                    .background(ShelfStyle.accent.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(ShelfStyle.accent.opacity(0.3), lineWidth: 0.5))
             }
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .onAppear {
-            ratings.loadIfNeeded(for: anime)
-        }
     }
 }
 

@@ -194,8 +194,10 @@ final class RatingsStore: ObservableObject {
 
     @Published private(set) var summaries: [Int: AnimeRatingsSummary] = [:]
     private var inFlight: Set<Int> = []
+    private var pendingUpdates: [Int: AnimeRatingsSummary] = [:]
+    private var flushTask: Task<Void, Never>?
 
-    private init() {}
+    init() {}
 
     func loadIfNeeded(for anime: Anime) {
         guard !AniShelfApp.isTesting, summaries[anime.id] == nil, !inFlight.contains(anime.id) else { return }
@@ -203,11 +205,38 @@ final class RatingsStore: ObservableObject {
         Task { @MainActor [weak self] in
             defer { self?.inFlight.remove(anime.id) }
             if let cached = await AnimeRatingService.shared.cachedSummary(for: anime.id) {
-                self?.summaries[anime.id] = cached
+                self?.enqueueUpdate(animeID: anime.id, summary: cached)
             }
             if let fetched = await AnimeRatingService.shared.fetchSummary(for: anime) {
-                self?.summaries[anime.id] = fetched
+                self?.enqueueUpdate(animeID: anime.id, summary: fetched)
             }
         }
+    }
+
+    /// Coalesces rapid rating responses into a single @Published update every ~250ms
+    /// to avoid re-render storms while scrolling grids/lists.
+    func enqueueUpdate(animeID: Int, summary: AnimeRatingsSummary) {
+        if summaries[animeID] == summary && pendingUpdates[animeID] == nil {
+            return
+        }
+        pendingUpdates[animeID] = summary
+        guard flushTask == nil else { return }
+        flushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            self?.flushPendingUpdates()
+        }
+    }
+
+    func flushPendingUpdates() {
+        flushTask?.cancel()
+        flushTask = nil
+        guard !pendingUpdates.isEmpty else { return }
+        var next = summaries
+        for (id, summary) in pendingUpdates {
+            next[id] = summary
+        }
+        pendingUpdates.removeAll()
+        summaries = next
     }
 }

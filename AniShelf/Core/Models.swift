@@ -185,7 +185,54 @@ enum SkipTimingsResolver {
     }
 }
 
+struct WatchHistoryDayGroup: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let entries: [WatchHistoryEntry]
+}
+
 enum WatchTimestampFormatter {
+    private static let lock = NSLock()
+    private static let ruLocale = Locale(identifier: "ru_RU")
+    private static let enLocale = Locale(identifier: "en_US")
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let dayMonthFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "d MMM"
+        return f
+    }()
+
+    private static let mediumDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .none
+        return f
+    }()
+
+    static func shortTime(_ date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        timeFormatter.locale = L10n.isEnglish ? enLocale : ruLocale
+        timeFormatter.calendar = calendar
+        timeFormatter.timeZone = calendar.timeZone
+        return timeFormatter.string(from: date)
+    }
+
+    static func mediumDay(_ date: Date, locale: Locale, calendar: Calendar = .autoupdatingCurrent) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        mediumDayFormatter.locale = locale
+        mediumDayFormatter.calendar = calendar
+        mediumDayFormatter.timeZone = calendar.timeZone
+        return mediumDayFormatter.string(from: date)
+    }
+
     static func label(for progress: PlaybackProgress, now: Date = Date(), calendar: Calendar = .current) -> String {
         if progress.completed {
             let date = progress.completedAt ?? progress.updatedAt
@@ -195,13 +242,8 @@ enum WatchTimestampFormatter {
     }
 
     static func shortDateTime(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
-        let locale = L10n.isEnglish ? Locale(identifier: "en_US") : Locale(identifier: "ru_RU")
-        let timeFormatter = DateFormatter()
-        timeFormatter.locale = locale
-        timeFormatter.calendar = calendar
-        timeFormatter.timeZone = calendar.timeZone
-        timeFormatter.dateFormat = "HH:mm"
-        let timePart = timeFormatter.string(from: date)
+        let locale = L10n.isEnglish ? enLocale : ruLocale
+        let timePart = shortTime(date, calendar: calendar)
 
         if calendar.isDate(date, inSameDayAs: now) {
             return L10n.t("сегодня, \(timePart)", "today, \(timePart)")
@@ -210,12 +252,12 @@ enum WatchTimestampFormatter {
            calendar.isDate(date, inSameDayAs: yesterday) {
             return L10n.t("вчера, \(timePart)", "yesterday, \(timePart)")
         }
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = locale
-        dateFormatter.calendar = calendar
-        dateFormatter.timeZone = calendar.timeZone
-        dateFormatter.dateFormat = "d MMM"
-        let dayPart = dateFormatter.string(from: date).replacingOccurrences(of: ".", with: "")
+        lock.lock()
+        dayMonthFormatter.locale = locale
+        dayMonthFormatter.calendar = calendar
+        dayMonthFormatter.timeZone = calendar.timeZone
+        let dayPart = dayMonthFormatter.string(from: date).replacingOccurrences(of: ".", with: "")
+        lock.unlock()
         return "\(dayPart), \(timePart)"
     }
 }
@@ -884,6 +926,7 @@ struct EpisodeBookmark: Codable, Identifiable, Equatable, Sendable {
     var dubName: String?
     var positionSeconds: Double
     var note: String?
+    var thumbnailData: Data?
     var createdAt: Date
     var updatedAt: Date
 
@@ -898,6 +941,7 @@ struct EpisodeBookmark: Codable, Identifiable, Equatable, Sendable {
         dubName: String? = nil,
         positionSeconds: Double,
         note: String? = nil,
+        thumbnailData: Data? = nil,
         createdAt: Date = Date(),
         updatedAt: Date? = nil
     ) {
@@ -911,13 +955,14 @@ struct EpisodeBookmark: Codable, Identifiable, Equatable, Sendable {
         self.dubName = dubName
         self.positionSeconds = positionSeconds.isFinite ? max(0, positionSeconds) : 0
         self.note = note
+        self.thumbnailData = thumbnailData
         self.createdAt = createdAt
         self.updatedAt = updatedAt ?? createdAt
     }
 
     enum CodingKeys: String, CodingKey {
         case id, animeID, animeTitle, posterURL, episodeID, episodeNumber
-        case episodeTitle, dubName, positionSeconds, note, createdAt, updatedAt
+        case episodeTitle, dubName, positionSeconds, note, thumbnailData, createdAt, updatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -933,6 +978,7 @@ struct EpisodeBookmark: Codable, Identifiable, Equatable, Sendable {
         let pos = try c.decode(Double.self, forKey: .positionSeconds)
         positionSeconds = pos.isFinite ? max(0, pos) : 0
         note = try c.decodeIfPresent(String.self, forKey: .note)
+        thumbnailData = try? c.decodeIfPresent(Data.self, forKey: .thumbnailData)
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? createdAt
     }

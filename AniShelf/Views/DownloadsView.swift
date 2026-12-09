@@ -313,7 +313,16 @@ struct DownloadsView: View {
                                 .foregroundStyle(.white.opacity(0.92))
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 3)
-                                .shelfGlass(pillVariant(for: record.status), in: Capsule())
+                                .background(
+                                    (record.status == .failed ? Color.orange.opacity(0.22) : Color.white.opacity(0.08)),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        record.status == .failed ? Color.orange.opacity(0.4) : Color.white.opacity(0.14),
+                                        lineWidth: 0.5
+                                    )
+                                )
                         }
 
                         let epBytes = downloads.sizeBytes(forEpisodeID: record.id)

@@ -43,6 +43,8 @@ final class ICloudProgressSync: NSObject, ObservableObject {
     @Published private(set) var status: ICloudSyncStatus = .unavailable
     @Published private(set) var syncedTitlesCount: Int = 0
     @Published private(set) var syncedEpisodesCount: Int = 0
+    @Published private(set) var syncedHistoryCount: Int = 0
+    @Published private(set) var syncedBookmarksCount: Int = 0
 
     private let maxRemoteBytes = 10 * 1024 * 1024
     private let fileName = "AniShelfProgress.json"
@@ -133,6 +135,8 @@ final class ICloudProgressSync: NSObject, ObservableObject {
             }.value
             syncedTitlesCount = merged.subscriptions.count
             syncedEpisodesCount = merged.progress.count
+            syncedHistoryCount = merged.watchHistory.count
+            syncedBookmarksCount = merged.bookmarks.count
             status = .synced(Date())
             return merged
         } catch {
@@ -196,6 +200,8 @@ final class ICloudProgressSync: NSObject, ObservableObject {
         if let remote {
             syncedTitlesCount = remote.subscriptions.count
             syncedEpisodesCount = remote.progress.count
+            syncedHistoryCount = remote.watchHistory.count
+            syncedBookmarksCount = remote.bookmarks.count
             onRemoteStateUpdate?(remote)
             status = .synced(Date())
         }
@@ -233,11 +239,34 @@ final class ICloudProgressSync: NSObject, ObservableObject {
         }
     }
 
-    private nonisolated static func coordinatedMergeAndWrite(
+    nonisolated static func coordinatedMergeAndWrite(
         at url: URL,
         localState: ICloudSyncState,
         maxBytes: Int
     ) throws -> ICloudSyncState {
+        // Empty-device guard: never write an empty snapshot over iCloud or create an empty file.
+        // Perform a strictly read-only pull so a fresh Mac/iPhone receives cloud data without clobbering it.
+        if localState.isEmpty {
+            var readCoordinatorError: NSError?
+            var pulled = localState
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: url, options: [], error: &readCoordinatorError) { readURL in
+                if FileManager.default.fileExists(atPath: readURL.path),
+                   let remote = Self.readState(from: readURL, maxBytes: maxBytes) {
+                    pulled = CloudStateMerger.merge(local: pulled, remote: remote)
+                }
+                if let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: readURL), !conflicts.isEmpty {
+                    for version in conflicts {
+                        if let conflictState = Self.readState(from: version.url, maxBytes: maxBytes) {
+                            pulled = CloudStateMerger.merge(local: pulled, remote: conflictState)
+                        }
+                    }
+                }
+            }
+            if let readCoordinatorError { throw readCoordinatorError }
+            return pulled
+        }
+
         var coordinatorError: NSError?
         var operationError: Error?
         var mergedResult = localState
@@ -252,11 +281,9 @@ final class ICloudProgressSync: NSObject, ObservableObject {
         ) { readURL, writeURL in
             do {
                 var accumulated = localState
-                var remoteExists = false
 
                 if FileManager.default.fileExists(atPath: readURL.path),
                    let remote = Self.readState(from: readURL, maxBytes: maxBytes) {
-                    remoteExists = true
                     accumulated = CloudStateMerger.merge(local: accumulated, remote: remote)
                 }
 
@@ -264,7 +291,6 @@ final class ICloudProgressSync: NSObject, ObservableObject {
                 if let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: readURL), !conflicts.isEmpty {
                     for version in conflicts {
                         if let conflictState = Self.readState(from: version.url, maxBytes: maxBytes) {
-                            remoteExists = true
                             accumulated = CloudStateMerger.merge(local: accumulated, remote: conflictState)
                         }
                         version.isResolved = true
@@ -272,8 +298,8 @@ final class ICloudProgressSync: NSObject, ObservableObject {
                     try? NSFileVersion.removeOtherVersionsOfItem(at: readURL)
                 }
 
-                // Never overwrite iCloud (or create an empty file over a pending placeholder) with an empty device state.
-                if accumulated.isEmpty && !remoteExists {
+                // Double-check: never write an empty state to iCloud.
+                if accumulated.isEmpty {
                     mergedResult = accumulated
                     return
                 }
@@ -307,11 +333,17 @@ final class ICloudProgressSync: NSObject, ObservableObject {
     }
 
     nonisolated static func decodeState(from data: Data) -> ICloudSyncState? {
-        if let state = try? JSONDecoder().decode(ICloudSyncState.self, from: data) {
+        if let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           dict["schemaVersion"] != nil,
+           let state = try? JSONDecoder().decode(ICloudSyncState.self, from: data) {
             return state
         }
-        if let legacyMap = try? JSONDecoder().decode([String: PlaybackProgress].self, from: data) {
+        if let legacyMap = try? JSONDecoder().decode([String: PlaybackProgress].self, from: data),
+           !legacyMap.isEmpty {
             return ICloudSyncState(schemaVersion: 1, updatedAt: Date(), progress: legacyMap)
+        }
+        if let state = try? JSONDecoder().decode(ICloudSyncState.self, from: data) {
+            return state
         }
         return nil
     }

@@ -82,11 +82,7 @@ enum ReleaseCountdownFormatter {
             let weekday = mondayBasedWeekday(for: date, calendar: calendar)
             let shortDay = shortWeekdayName(for: weekday)
 
-            let timeFormatter = DateFormatter()
-            timeFormatter.locale = Locale(identifier: "ru_RU")
-            timeFormatter.timeZone = calendar.timeZone
-            timeFormatter.dateFormat = "HH:mm"
-            let timeStr = timeFormatter.string(from: date)
+            let timeStr = WatchTimestampFormatter.shortTime(date, calendar: calendar)
 
             let group: ShelfScheduleGroup
             if calendar.isDate(date, inSameDayAs: now) {

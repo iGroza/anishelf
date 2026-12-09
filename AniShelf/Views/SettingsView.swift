@@ -121,12 +121,12 @@ struct SettingsView: View {
                             in: Capsule()
                         )
                 }
-                if icloud.status.isAvailable && (icloud.syncedTitlesCount > 0 || icloud.syncedEpisodesCount > 0) {
+                if icloud.status.isAvailable {
                     LabeledContent(
                         L10n.t("В облаке", "In iCloud"),
                         value: L10n.t(
-                            "\(icloud.syncedTitlesCount) тайтлов · \(icloud.syncedEpisodesCount) серий",
-                            "\(icloud.syncedTitlesCount) titles · \(icloud.syncedEpisodesCount) episodes"
+                            "Полка: \(icloud.syncedTitlesCount) · История: \(icloud.syncedHistoryCount) · Закладки: \(icloud.syncedBookmarksCount)",
+                            "Shelf: \(icloud.syncedTitlesCount) · History: \(icloud.syncedHistoryCount) · Bookmarks: \(icloud.syncedBookmarksCount)"
                         )
                     )
                 }
