@@ -11,16 +11,18 @@ struct SettingsView: View {
             Section {
                 HStack(spacing: 15) {
                     Image(systemName: "play.rectangle.on.rectangle.fill")
-                        .font(.largeTitle)
-                        .foregroundStyle(ShelfStyle.accent)
-                    VStack(alignment: .leading, spacing: 5) {
+                        .font(.title2)
+                        .foregroundStyle(.white)
+                        .frame(width: 52, height: 52)
+                        .shelfGlass(.tinted(ShelfStyle.accent), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("AniShelf").font(.title2.bold())
-                        Text("Ваши истории. В вашем темпе.")
+                        Text("Личная библиотека аниме для iOS и macOS")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
-                .padding(.vertical, 8)
+                .padding(.vertical, 6)
             }
             .listRowBackground(ShelfStyle.card)
 
@@ -34,8 +36,19 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    Text(icloud.status.isAvailable ? "Активно" : "Локально")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .shelfGlass(
+                            icloud.status.isAvailable ? .tinted(ShelfStyle.accent) : .clear,
+                            in: Capsule()
+                        )
                 }
                 Button("Синхронизировать сейчас") {
+                    ShelfHaptics.impact(.light)
                     Task { await library.syncProgressWithICloud() }
                 }
                 .disabled(!icloud.status.isAvailable || icloud.status == .syncing)
@@ -89,6 +102,7 @@ struct SettingsView: View {
                 }
 
                 Button("Проверить новые серии") {
+                    ShelfHaptics.impact(.light)
                     Task {
                         await library.refreshSubscriptions()
                         await downloads.reconcile()
@@ -104,6 +118,7 @@ struct SettingsView: View {
 
             Section("Хранилище") {
                 Button("Очистить кэш постеров") {
+                    ShelfHaptics.impact(.light)
                     Task {
                         await ImageLoader.shared.clearCache()
                         cacheClearedNotice = true

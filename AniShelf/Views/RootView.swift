@@ -1,12 +1,5 @@
 import SwiftUI
 
-enum ShelfStyle {
-    static let background = Color(red: 0.035, green: 0.055, blue: 0.095)
-    static let card = Color(red: 0.075, green: 0.105, blue: 0.16)
-    static let elevated = Color(red: 0.10, green: 0.14, blue: 0.21)
-    static let accent = Color(red: 0.25, green: 0.88, blue: 0.76)
-}
-
 enum ShelfTab: String, CaseIterable, Identifiable {
     case catalog
     case library
@@ -47,64 +40,28 @@ struct RootView: View {
         downloads.records.filter { $0.status == .queued || $0.status == .downloading }.count
     }
 
+    private var latestContinueWatching: (selection: PlaybackSelection, progress: PlaybackProgress)? {
+        var animeByID: [Int: Anime] = [:]
+        for record in downloads.records { animeByID[record.anime.id] = record.anime }
+        for subscription in library.subscriptions { animeByID[subscription.id] = subscription.anime }
+        return animeByID.values.flatMap { anime in
+            anime.sortedEpisodes.compactMap { episode -> (PlaybackSelection, PlaybackProgress)? in
+                guard let prog = library.progressFor(episode),
+                      !prog.completed,
+                      prog.seconds > 0 else { return nil }
+                return (PlaybackSelection(anime: anime, episode: episode), prog)
+            }
+        }
+        .sorted { $0.1.updatedAt > $1.1.updatedAt }
+        .first
+    }
+
     var body: some View {
         Group {
             #if os(macOS)
-            NavigationSplitView {
-                List(ShelfTab.allCases, selection: $selectedTab) { tab in
-                    HStack {
-                        Label(tab.title, systemImage: tab.systemImage)
-                        if tab == .downloads && activeDownloadsCount > 0 {
-                            Spacer()
-                            Text("\(activeDownloadsCount)")
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(ShelfStyle.accent, in: Capsule())
-                                .foregroundStyle(ShelfStyle.background)
-                        }
-                    }
-                    .tag(tab)
-                }
-                .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 260)
-                .navigationTitle("AniShelf")
-            } detail: {
-                NavigationStack(path: $catalogPath) {
-                    switch selectedTab ?? .catalog {
-                    case .catalog: CatalogView()
-                    case .library: LibraryView()
-                    case .downloads: DownloadsView()
-                    case .settings: SettingsView()
-                    }
-                }
-                .navigationDestination(for: Int.self) { animeID in
-                    DetailView(animeID: animeID)
-                }
-            }
+            macOSRoot
             #else
-            TabView(selection: $iOSTab) {
-                NavigationStack(path: $catalogPath) {
-                    CatalogView()
-                        .navigationDestination(for: Int.self) { animeID in
-                            DetailView(animeID: animeID)
-                        }
-                }
-                .tabItem { Label("Каталог", systemImage: "square.grid.2x2") }
-                .tag(ShelfTab.catalog)
-
-                NavigationStack { LibraryView() }
-                    .tabItem { Label("Моя полка", systemImage: "books.vertical") }
-                    .tag(ShelfTab.library)
-
-                NavigationStack { DownloadsView() }
-                    .tabItem { Label("Загрузки", systemImage: "arrow.down.circle") }
-                    .badge(activeDownloadsCount)
-                    .tag(ShelfTab.downloads)
-
-                NavigationStack { SettingsView() }
-                    .tabItem { Label("Настройки", systemImage: "slider.horizontal.3") }
-                    .tag(ShelfTab.settings)
-            }
+            iOSRoot
             #endif
         }
         .tint(ShelfStyle.accent)
@@ -114,6 +71,91 @@ struct RootView: View {
             await applyLaunchRouteIfPresent()
         }
     }
+
+    #if os(macOS)
+    private var macOSRoot: some View {
+        NavigationSplitView {
+            List(ShelfTab.allCases, selection: $selectedTab) { tab in
+                HStack {
+                    Label(tab.title, systemImage: tab.systemImage)
+                    if tab == .downloads && activeDownloadsCount > 0 {
+                        Spacer()
+                        Text("\(activeDownloadsCount)")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
+                    }
+                }
+                .tag(tab)
+            }
+            .navigationSplitViewColumnWidth(min: 195, ideal: 225, max: 260)
+            .navigationTitle("AniShelf")
+        } detail: {
+            NavigationStack(path: $catalogPath) {
+                switch selectedTab ?? .catalog {
+                case .catalog: CatalogView()
+                case .library: LibraryView()
+                case .downloads: DownloadsView()
+                case .settings: SettingsView()
+                }
+            }
+            .navigationDestination(for: Int.self) { animeID in
+                DetailView(animeID: animeID)
+            }
+        }
+    }
+    #endif
+
+    #if os(iOS)
+    @ViewBuilder
+    private var iOSRoot: some View {
+        let baseTabView = TabView(selection: $iOSTab) {
+            NavigationStack(path: $catalogPath) {
+                CatalogView()
+                    .navigationDestination(for: Int.self) { animeID in
+                        DetailView(animeID: animeID)
+                    }
+            }
+            .tabItem { Label("Каталог", systemImage: "square.grid.2x2") }
+            .tag(ShelfTab.catalog)
+
+            NavigationStack { LibraryView() }
+                .tabItem { Label("Моя полка", systemImage: "books.vertical") }
+                .tag(ShelfTab.library)
+
+            NavigationStack { DownloadsView() }
+                .tabItem { Label("Загрузки", systemImage: "arrow.down.circle") }
+                .badge(activeDownloadsCount)
+                .tag(ShelfTab.downloads)
+
+            NavigationStack { SettingsView() }
+                .tabItem { Label("Настройки", systemImage: "slider.horizontal.3") }
+                .tag(ShelfTab.settings)
+        }
+
+        if #available(iOS 26.1, *) {
+            baseTabView
+                .tabBarMinimizeBehavior(.onScrollDown)
+                .tabViewBottomAccessory(isEnabled: latestContinueWatching != nil) {
+                    if let current = latestContinueWatching {
+                        ContinueWatchingAccessory(
+                            selection: current.selection,
+                            progress: current.progress
+                        ) {
+                            ShelfHaptics.impact(.light)
+                            deepLinkPlayer = current.selection
+                        }
+                    }
+                }
+        } else if #available(iOS 26.0, *) {
+            baseTabView
+                .tabBarMinimizeBehavior(.onScrollDown)
+        } else {
+            baseTabView
+        }
+    }
+    #endif
 
     private func applyLaunchRouteIfPresent() async {
         guard !appliedLaunchRoute else { return }
@@ -135,6 +177,15 @@ struct RootView: View {
             selectedTab = .catalog
             iOSTab = .catalog
         case "library":
+            if let anime = try? await AnimeAPI.shared.detail(id: animeID) {
+                if !library.isSubscribed(anime.id) {
+                    library.subscribe(anime)
+                }
+                if let first = anime.sortedEpisodes.first {
+                    let duration = Double(first.safeDuration ?? 1420)
+                    library.record(episodeID: first.id, seconds: duration * 0.42, duration: duration, completed: false)
+                }
+            }
             selectedTab = .library
             iOSTab = .library
         case "settings":
@@ -160,6 +211,50 @@ struct RootView: View {
         default:
             break
         }
+    }
+}
+
+private struct ContinueWatchingAccessory: View {
+    let selection: PlaybackSelection
+    let progress: PlaybackProgress
+    let onTap: () -> Void
+
+    private var fraction: Double {
+        guard progress.duration > 0 else { return 0 }
+        return min(1, max(0, progress.seconds / progress.duration))
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 10) {
+                PosterView(url: selection.anime.posterURL)
+                    .frame(width: 28, height: 38)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(selection.anime.title)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(selection.episode.title)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Text("· \(Int(fraction * 100))%")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(ShelfStyle.accent)
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "play.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ShelfStyle.accent)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Продолжить просмотр: \(selection.anime.title), \(selection.episode.title)")
     }
 }
 
@@ -209,17 +304,40 @@ struct AnimeCard: View {
         VStack(alignment: .leading, spacing: 10) {
             PosterView(url: anime.posterURL)
                 .aspectRatio(0.69, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 15))
+                .overlay(alignment: .bottom) {
+                    LinearGradient(
+                        colors: [.clear, Color.black.opacity(0.45)],
+                        startPoint: .center,
+                        endPoint: .bottom
+                    )
+                    .allowsHitTesting(false)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                )
                 .overlay(alignment: .topLeading) {
                     if anime.isOngoing == true {
                         Text("ОНГОИНГ")
                             .font(.system(size: 9, weight: .heavy, design: .rounded))
                             .tracking(0.8)
-                            .padding(.horizontal, 8)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 5)
-                            .background(ShelfStyle.accent, in: Capsule())
-                            .foregroundStyle(ShelfStyle.background)
+                            .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
                             .padding(9)
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if let year = anime.year {
+                        Text(String(year))
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .shelfGlass(.clear, in: Capsule())
+                            .padding(8)
                     }
                 }
             Text(anime.title)
@@ -227,11 +345,6 @@ struct AnimeCard: View {
                 .foregroundStyle(.white)
                 .lineLimit(2)
                 .frame(height: 40, alignment: .topLeading)
-            if let year = anime.year {
-                Text(String(year))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
@@ -243,27 +356,24 @@ struct ShelfErrorView: View {
     let retry: () -> Void
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             Image(systemName: "wifi.exclamationmark")
                 .font(.title2)
+                .foregroundStyle(ShelfStyle.accent)
             Text(message)
                 .font(.subheadline)
                 .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
             Button("Попробовать снова", action: retry)
-                .buttonStyle(.bordered)
+                .shelfGlassButton()
         }
-        .foregroundStyle(.secondary)
         .padding(24)
         .frame(maxWidth: .infinity)
-        .background(ShelfStyle.card, in: RoundedRectangle(cornerRadius: 18))
+        .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 }
 
 extension View {
-    func shelfBackground() -> some View {
-        self.background(ShelfStyle.background.ignoresSafeArea())
-    }
-
     @ViewBuilder
     func playerPresentation(selection: Binding<PlaybackSelection?>) -> some View {
         #if os(iOS)
@@ -271,7 +381,7 @@ extension View {
         #else
         self.sheet(item: selection) {
             PlayerView(selection: $0)
-                .frame(minWidth: 900, idealWidth: 1080, minHeight: 560, idealHeight: 680)
+                .frame(minWidth: 920, idealWidth: 1100, minHeight: 580, idealHeight: 700)
         }
         #endif
     }

@@ -309,17 +309,22 @@ final class PlaybackController: ObservableObject {
 
     func skipActiveInterval() {
         guard let skip = activeSkipTarget else { return }
+        ShelfHaptics.impact(.medium)
         seek(skip.target)
         showFeedback(skip.label)
     }
 
     func showFeedback(_ message: String) {
         feedbackTask?.cancel()
-        seekFeedback = message
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            seekFeedback = message
+        }
         feedbackTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled else { return }
-            self?.seekFeedback = nil
+            withAnimation(.easeOut(duration: 0.2)) {
+                self?.seekFeedback = nil
+            }
         }
     }
 
@@ -565,12 +570,13 @@ struct PlayerView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 10) {
             topBar
             playerStage
             bottomControls
         }
-        .background(.black)
+        .padding(.vertical, 8)
+        .background(Color.black.ignoresSafeArea())
         .foregroundStyle(.white)
         .onAppear { playback.start() }
         .onDisappear { playback.stop() }
@@ -628,47 +634,55 @@ struct PlayerView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 14) {
-            Button { dismiss() } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title2)
+        ShelfGlassContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    ShelfHaptics.impact(.light)
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 38, height: 38)
+                }
+                .buttonStyle(.plain)
+                .shelfGlass(.interactive(nil), in: Circle())
+                .accessibilityLabel("Закрыть плеер")
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(playback.anime.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Text(playback.episode.title)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    if playback.isOffline {
+                        Label("Офлайн", systemImage: "checkmark.circle.fill")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ShelfStyle.accent)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .shelfGlass(.regular, in: Capsule())
+
+                AirPlayRoutePicker()
+                    .frame(width: 38, height: 38)
+                    .shelfGlass(.interactive(nil), in: Circle())
+                    .accessibilityLabel("AirPlay")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Закрыть плеер")
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(playback.anime.title)
-                    .font(.headline)
-                    .lineLimit(1)
-                Text(playback.episode.title)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 0)
-
-            if playback.isOffline {
-                Label("Офлайн", systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(ShelfStyle.accent.opacity(0.2), in: Capsule())
-                    .foregroundStyle(ShelfStyle.accent)
-            }
-
-            AirPlayRoutePicker()
-                .frame(width: 28, height: 28)
-                .accessibilityLabel("AirPlay")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 14)
     }
 
     private var playerStage: some View {
         ZStack {
             #if os(iOS)
             NativePlayer(player: playback.player) { delta in
+                ShelfHaptics.impact(.light)
                 playback.skip(by: delta)
             }
             #else
@@ -678,10 +692,10 @@ struct PlayerView: View {
             if let feedback = playback.seekFeedback {
                 Text(feedback)
                     .font(.headline.monospacedDigit())
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 20)
                     .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .transition(.opacity)
+                    .shelfGlass(.regular, in: Capsule())
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
             }
 
             if let skip = playback.activeSkipTarget {
@@ -694,15 +708,16 @@ struct PlayerView: View {
                         } label: {
                             Label(skip.label, systemImage: "forward.fill")
                                 .font(.subheadline.weight(.semibold))
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .background(ShelfStyle.accent, in: Capsule())
-                                .foregroundStyle(ShelfStyle.background)
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 11)
                         }
                         .buttonStyle(.plain)
+                        .shelfGlass(.interactive(ShelfStyle.accent), in: Capsule())
                         .padding(20)
                     }
                 }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
 
             if let remaining = playback.autoPlayCountdown, let nextEpisode = playback.next {
@@ -712,21 +727,26 @@ struct PlayerView: View {
                     Text(nextEpisode.title)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    HStack(spacing: 12) {
-                        Button("Отмена") {
-                            playback.cancelAutoPlayCountdown()
+                    ShelfGlassContainer(spacing: 12) {
+                        HStack(spacing: 12) {
+                            Button("Отмена") {
+                                playback.cancelAutoPlayCountdown()
+                            }
+                            .shelfGlassButton()
+
+                            Button("Смотреть сейчас") {
+                                playback.playNext()
+                            }
+                            .shelfGlassButton(prominent: true)
+                            .tint(ShelfStyle.accent)
+                            .foregroundStyle(ShelfStyle.background)
                         }
-                        .buttonStyle(.bordered)
-                        Button("Смотреть сейчас") {
-                            playback.playNext()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .foregroundStyle(ShelfStyle.background)
                     }
                 }
                 .padding(24)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .padding()
+                .transition(.scale(scale: 0.94).combined(with: .opacity))
             }
 
             if let error = playback.error {
@@ -739,10 +759,12 @@ struct PlayerView: View {
                     Button("Повторить") {
                         playback.start(at: playback.time)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .shelfGlassButton(prominent: true)
+                    .tint(ShelfStyle.accent)
+                    .foregroundStyle(ShelfStyle.background)
                 }
                 .padding(28)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .padding()
             }
         }
@@ -750,79 +772,103 @@ struct PlayerView: View {
     }
 
     private var bottomControls: some View {
-        HStack(spacing: 16) {
-            Menu {
-                ForEach(rates, id: \.self) { rate in
-                    Button {
-                        playback.setPlaybackRate(rate)
-                    } label: {
-                        if rate == playback.rate {
-                            Label("\(rate.formatted())×", systemImage: "checkmark")
-                        } else {
-                            Text("\(rate.formatted())×")
+        ShelfGlassContainer(spacing: 10) {
+            HStack(spacing: 16) {
+                Menu {
+                    ForEach(rates, id: \.self) { rate in
+                        Button {
+                            playback.setPlaybackRate(rate)
+                        } label: {
+                            if rate == playback.rate {
+                                Label("\(rate.formatted())×", systemImage: "checkmark")
+                            } else {
+                                Text("\(rate.formatted())×")
+                            }
                         }
                     }
+                } label: {
+                    Text("\(playback.rate.formatted())×")
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.white)
                 }
-            } label: {
-                Text("\(playback.rate.formatted())×")
-                    .font(.subheadline.monospacedDigit().weight(.medium))
-            }
-            .accessibilityLabel("Скорость воспроизведения")
+                .accessibilityLabel("Скорость воспроизведения")
 
-            let qualities = playback.episode.availableQualities.isEmpty
-                ? VideoQuality.allCases
-                : playback.episode.availableQualities
-            Menu {
-                ForEach(qualities) { quality in
-                    Button {
-                        playback.changeQuality(quality)
-                    } label: {
-                        if quality == playback.quality {
-                            Label(quality.title, systemImage: "checkmark")
-                        } else {
-                            Text(quality.title)
+                let qualities = playback.episode.availableQualities.isEmpty
+                    ? VideoQuality.allCases
+                    : playback.episode.availableQualities
+                Menu {
+                    ForEach(qualities) { quality in
+                        Button {
+                            playback.changeQuality(quality)
+                        } label: {
+                            if quality == playback.quality {
+                                Label(quality.title, systemImage: "checkmark")
+                            } else {
+                                Text(quality.title)
+                            }
                         }
                     }
+                } label: {
+                    Text(playback.quality.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(playback.isOffline ? Color.white.opacity(0.45) : Color.white)
                 }
-            } label: {
-                Text(playback.quality.title)
-                    .font(.subheadline.weight(.medium))
-            }
-            .disabled(playback.isOffline)
-            .accessibilityLabel("Качество видео")
+                .disabled(playback.isOffline)
+                .accessibilityLabel("Качество видео")
 
-            Button { playback.skip(by: -10) } label: {
-                Image(systemName: "gobackward.10")
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Назад на 10 секунд")
+                Divider()
+                    .frame(height: 18)
+                    .overlay(Color.white.opacity(0.2))
 
-            Button { playback.skip(by: 10) } label: {
-                Image(systemName: "goforward.10")
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Вперёд на 10 секунд")
-
-            Spacer()
-
-            if playback.previous != nil {
-                Button { playback.playPrevious() } label: {
-                    Image(systemName: "backward.end.fill")
+                Button {
+                    ShelfHaptics.impact(.light)
+                    playback.skip(by: -10)
+                } label: {
+                    Image(systemName: "gobackward.10")
+                        .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Предыдущая серия")
-            }
+                .accessibilityLabel("Назад на 10 секунд")
 
-            if playback.next != nil {
-                Button { playback.playNext() } label: {
-                    Image(systemName: "forward.end.fill")
+                Button {
+                    ShelfHaptics.impact(.light)
+                    playback.skip(by: 10)
+                } label: {
+                    Image(systemName: "goforward.10")
+                        .font(.subheadline.weight(.semibold))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Следующая серия")
+                .accessibilityLabel("Вперёд на 10 секунд")
+
+                Spacer(minLength: 4)
+
+                if playback.previous != nil {
+                    Button {
+                        ShelfHaptics.impact(.light)
+                        playback.playPrevious()
+                    } label: {
+                        Image(systemName: "backward.end.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Предыдущая серия")
+                }
+
+                if playback.next != nil {
+                    Button {
+                        ShelfHaptics.impact(.light)
+                        playback.playNext()
+                    } label: {
+                        Image(systemName: "forward.end.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Следующая серия")
+                }
             }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .shelfGlass(.regular, in: Capsule())
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 14)
         .tint(ShelfStyle.accent)
     }
 }

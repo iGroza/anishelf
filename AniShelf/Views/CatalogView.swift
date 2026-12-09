@@ -6,6 +6,14 @@ private enum CatalogSection: String, CaseIterable, Identifiable {
     case schedule = "Расписание"
 
     var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .all: return "sparkles"
+        case .ongoing: return "flame.fill"
+        case .schedule: return "calendar"
+        }
+    }
 }
 
 @MainActor
@@ -89,7 +97,9 @@ struct CatalogView: View {
     @StateObject private var model = CatalogModel()
     @State private var search = ""
     @State private var section: CatalogSection = .all
-    private let columns = [GridItem(.adaptive(minimum: 145, maximum: 220), spacing: 16)]
+    @Namespace private var filterNamespace
+
+    private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 16)]
 
     private var queryKey: String {
         "\(section.rawValue)|\(search)"
@@ -99,23 +109,19 @@ struct CatalogView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if search.isEmpty {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("СЛЕДУЮЩАЯ ИСТОРИЯ")
-                            .font(.caption2.weight(.bold))
-                            .tracking(2)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Каталог AniLiberty")
+                            .font(.caption.weight(.semibold))
+                            .tracking(0.8)
                             .foregroundStyle(ShelfStyle.accent)
-                        Text("Найди своё аниме")
+                        Text("Новые релизы")
                             .font(.title2.weight(.bold))
-                        Text("Смотри сейчас. Сохраняй на потом.")
+                        Text("Смотри онлайн или сохраняй серии заранее.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                    Picker("Раздел", selection: $section) {
-                        ForEach(CatalogSection.allCases) { item in
-                            Text(item.rawValue).tag(item)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+
+                    filterBar
                 }
 
                 if section == .schedule && search.isEmpty {
@@ -130,6 +136,24 @@ struct CatalogView: View {
         .navigationTitle("AniShelf")
         .searchable(text: $search, prompt: "Название аниме")
         .autocorrectionDisabled()
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Button {
+                    Task {
+                        await model.reload(
+                            search: search.trimmingCharacters(in: .whitespacesAndNewlines),
+                            section: section
+                        )
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .help("Обновить каталог")
+                .accessibilityLabel("Обновить каталог")
+            }
+        }
+        #endif
         .task(id: queryKey) {
             do {
                 if !search.isEmpty {
@@ -150,9 +174,40 @@ struct CatalogView: View {
         }
     }
 
+    private var filterBar: some View {
+        ShelfGlassContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                ForEach(CatalogSection.allCases) { item in
+                    let isSelected = (section == item)
+                    Button {
+                        guard section != item else { return }
+                        ShelfHaptics.impact(.light)
+                        withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
+                            section = item
+                        }
+                    } label: {
+                        Label(item.rawValue, systemImage: item.symbol)
+                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? .white : .secondary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .shelfGlass(
+                        isSelected ? .interactive(ShelfStyle.accent) : .interactive(nil),
+                        in: Capsule()
+                    )
+                    .shelfGlassID(item.rawValue, in: filterNamespace)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private var catalogGridContent: some View {
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 22) {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 20) {
             ForEach(model.anime) { anime in
                 NavigationLink { DetailView(animeID: anime.id) } label: {
                     AnimeCard(anime: anime)
@@ -173,7 +228,7 @@ struct CatalogView: View {
                 Task { await model.more() }
             }
             .frame(maxWidth: .infinity)
-            .buttonStyle(.bordered)
+            .shelfGlassButton()
         } else if model.anime.isEmpty {
             ContentUnavailableView.search(text: search)
         }
@@ -193,9 +248,14 @@ struct CatalogView: View {
             ContentUnavailableView("Расписание пусто", systemImage: "calendar")
         } else {
             ForEach(model.groupedSchedule, id: \.dayOrder) { group in
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     Text(group.dayTitle)
-                        .font(.title3.bold())
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
+
                     LazyVGrid(columns: columns, alignment: .leading, spacing: 20) {
                         ForEach(group.entries) { entry in
                             NavigationLink { DetailView(animeID: entry.release.id) } label: {
