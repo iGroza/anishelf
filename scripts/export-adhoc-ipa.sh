@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TEAM_ID="${TEAM_ID:-VY584L2N3F}"
+TEAM_ID="${TEAM_ID:?Set TEAM_ID=<YOUR_APPLE_TEAM_ID>}"
 BUNDLE_ID="${BUNDLE_ID:-dev.igroza.AniShelf}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
