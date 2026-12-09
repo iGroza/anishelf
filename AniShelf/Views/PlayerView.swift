@@ -1068,6 +1068,22 @@ final class PlaybackController: NSObject, ObservableObject {
         performSkipPillAction()
     }
 
+    func saveBookmark(note: String? = nil) {
+        let pos = displayTime
+        let dubName = LibraryStore.shared.resolvedDub(for: anime).title
+        LibraryStore.shared.addBookmark(
+            anime: anime,
+            episode: episode,
+            dubName: dubName,
+            positionSeconds: pos,
+            note: note
+        )
+        let total = Int(max(0, pos))
+        let ts = String(format: "%d:%02d", total / 60, total % 60)
+        ShelfHaptics.success()
+        showFeedback(L10n.t("Закладка · \(ts)", "Bookmark saved · \(ts)"))
+    }
+
     func showFeedback(_ message: String) {
         feedbackTask?.cancel()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
@@ -1461,6 +1477,8 @@ struct PlayerView: View {
 
     @State private var showEpisodePicker = false
     @State private var showSkipEditor = false
+    @State private var showBookmarkNoteAlert = false
+    @State private var bookmarkNoteDraft = ""
 
     private let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
@@ -1710,6 +1728,16 @@ struct PlayerView: View {
             #if os(macOS)
             .frame(minWidth: 460, minHeight: 520)
             #endif
+        }
+        .alert(L10n.t("Закладка с заметкой", "Bookmark with Note"), isPresented: $showBookmarkNoteAlert) {
+            TextField(L10n.t("Например: крутой момент", "e.g. Epic scene"), text: $bookmarkNoteDraft)
+            Button(L10n.t("Сохранить", "Save")) {
+                playback.saveBookmark(note: bookmarkNoteDraft)
+                bookmarkNoteDraft = ""
+            }
+            Button(L10n.t("Отмена", "Cancel"), role: .cancel) {
+                bookmarkNoteDraft = ""
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .aniShelfDemoGestures)) { _ in
             Task { @MainActor in
@@ -2134,6 +2162,24 @@ struct PlayerView: View {
                     #endif
 
                     Spacer(minLength: 4)
+
+                    Button {
+                        playback.saveBookmark()
+                    } label: {
+                        Image(systemName: "bookmark")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            bookmarkNoteDraft = ""
+                            showBookmarkNoteAlert = true
+                        } label: {
+                            Label(L10n.t("Закладка с заметкой", "Bookmark with Note"), systemImage: "bookmark.fill")
+                        }
+                    }
+                    .help(L10n.t("Сохранить закладку", "Save Bookmark"))
+                    .accessibilityLabel(L10n.t("Сохранить закладку", "Save Bookmark"))
 
                     Button {
                         ShelfHaptics.impact(.light)

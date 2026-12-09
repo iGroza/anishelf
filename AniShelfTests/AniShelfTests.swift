@@ -1728,6 +1728,121 @@ final class AniShelfTests: XCTestCase {
         XCTAssertTrue(decodedV1?.watchHistory.isEmpty == true)
     }
 
+    // MARK: - BRAIN-NOTE-34: Player Bookmarks, Tombstone Sync & Per-Anime Download Protection
+
+    @MainActor
+    func testBookmarksCreationICloudMergeTombstonesAndSeekPayload() {
+        let t1 = Date(timeIntervalSince1970: 1_700_100_000)
+        let t2 = Date(timeIntervalSince1970: 1_700_100_100)
+
+        let ep = makeEpisode(id: "bm-ep-12", ordinal: 12)
+        let anime = makeAnime(id: 8080, episodes: [ep])
+
+        let bm1 = EpisodeBookmark(
+            id: "bm-1",
+            animeID: String(anime.id),
+            animeTitle: anime.title,
+            episodeID: ep.id,
+            episodeNumber: 12,
+            episodeTitle: "Climax",
+            dubName: "Animedia",
+            positionSeconds: 312.5,
+            note: "Epic moment",
+            createdAt: t1,
+            updatedAt: t1
+        )
+        let bm2 = EpisodeBookmark(
+            id: "bm-2",
+            animeID: String(anime.id),
+            animeTitle: anime.title,
+            episodeID: ep.id,
+            episodeNumber: 12,
+            positionSeconds: 840.0,
+            createdAt: t2,
+            updatedAt: t2
+        )
+
+        // Selection payload carries exact bookmark timestamp
+        let selection = PlaybackSelection(anime: anime, episode: ep, startAtSeconds: bm1.positionSeconds)
+        XCTAssertEqual(selection.startAtSeconds, 312.5)
+
+        // iCloud merge: Device A has bm1, Device B deletes bm1 at t2 > t1 and adds bm2
+        let stateA = ICloudSyncState(schemaVersion: 2, updatedAt: t1, bookmarks: [bm1])
+        let stateB = ICloudSyncState(
+            schemaVersion: 2,
+            updatedAt: t2,
+            bookmarks: [bm2],
+            deletedBookmarkDates: ["bm-1": t2]
+        )
+        let merged = CloudStateMerger.merge(local: stateA, remote: stateB)
+        XCTAssertEqual(merged.bookmarks.map(\.id), ["bm-2"], "Tombstoned bm-1 must stay deleted while bm-2 merges cleanly")
+        XCTAssertEqual(merged.deletedBookmarkDates["bm-1"], t2)
+    }
+
+    @MainActor
+    func testDownloadProtectionPreservesProtectedAnimeInAutoCleanupAndDeleteAll() {
+        let now = Date()
+        let oldWatched = now.addingTimeInterval(-48 * 3600)
+        let epProtected = makeEpisode(id: "prot-ep-1-\(UUID().uuidString)", ordinal: 1)
+        let epNormal = makeEpisode(id: "norm-ep-1-\(UUID().uuidString)", ordinal: 1)
+        let protectedAnime = makeAnime(id: 9201, episodes: [epProtected])
+        let normalAnime = makeAnime(id: 9202, episodes: [epNormal])
+
+        // 1. CleanupPlanner skips protected anime even when watched > 24h ago
+        let records = [
+            DownloadRecord(id: epProtected.id, anime: protectedAnime, episode: epProtected, status: .completed, progress: 1, automatic: false),
+            DownloadRecord(id: epNormal.id, anime: normalAnime, episode: epNormal, status: .completed, progress: 1, automatic: false)
+        ]
+        let progress: [String: PlaybackProgress] = [
+            epProtected.id: PlaybackProgress(seconds: 1440, duration: 1440, completed: true, completedAt: oldWatched, updatedAt: oldWatched),
+            epNormal.id: PlaybackProgress(seconds: 1440, duration: 1440, completed: true, completedAt: oldWatched, updatedAt: oldWatched)
+        ]
+        let expired = CleanupPlanner.expiredEpisodeIDs(
+            records: records,
+            progress: progress,
+            now: now,
+            enabled: true,
+            protectedAnimeIDs: ["9201"]
+        )
+        XCTAssertFalse(expired.contains(epProtected.id), "Protected anime must be skipped by auto-cleanup")
+        XCTAssertTrue(expired.contains(epNormal.id), "Unprotected anime should still expire normally")
+
+        // 2. DownloadManager.removeAllDownloads preserves protected anime and deletes unprotected anime
+        let manager = DownloadManager.shared
+        manager.enqueue(anime: protectedAnime, episode: epProtected, automatic: false)
+        manager.enqueue(anime: normalAnime, episode: epNormal, automatic: false)
+        let keptCount = manager.removeAllDownloads(protectedAnimeIDs: ["9201"])
+        XCTAssertEqual(keptCount, 1)
+        XCTAssertTrue(manager.records.contains(where: { $0.id == epProtected.id }), "Protected anime must survive Delete All")
+        XCTAssertFalse(manager.records.contains(where: { $0.id == epNormal.id }), "Unprotected anime must be deleted by Delete All")
+
+        // Clean up test record after removing protection
+        _ = manager.removeAllDownloads(protectedAnimeIDs: [])
+    }
+
+    // MARK: - BRAIN-NOTE-35: Multi-Platform Average Rating Summary
+
+    func testAnimeRatingsSummaryNormalizationAverageAndBreakdown() {
+        // AniList 88/100 -> 8.8; ignores nil and <= 0 values
+        let summary = AnimeRatingsSummary.from(
+            mal: 8.72,
+            aniListScore100: 88,
+            shikimori: 8.8,
+            kinopoisk: 0.0,
+            imdb: 9.0
+        )
+        XCTAssertEqual(summary.sources.count, 4)
+        XCTAssertEqual(summary.average ?? 0, (8.72 + 8.8 + 8.8 + 9.0) / 4.0, accuracy: 0.001)
+        XCTAssertEqual(summary.formattedAverage, "8.8")
+        XCTAssertEqual(summary.breakdownText, "MAL 8.7 · AniList 8.8 · Shiki 8.8 · IMDb 9.0")
+
+        // Empty / all invalid -> nil average
+        let empty = AnimeRatingsSummary.from(mal: nil, aniListScore100: 0, shikimori: -1, kinopoisk: nil, imdb: nil)
+        XCTAssertNil(empty.average)
+        XCTAssertNil(empty.formattedAverage)
+        XCTAssertEqual(empty.breakdownText, "")
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")

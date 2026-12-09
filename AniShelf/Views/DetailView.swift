@@ -4,6 +4,7 @@ struct DetailView: View {
     let animeID: Int
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var ratings: RatingsStore
     @State private var anime: Anime?
     @State private var loading = false
     @State private var loadingDubs = false
@@ -88,17 +89,14 @@ struct DetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            if let anime, downloads.records.contains(where: { $0.anime.id == anime.id }) {
+            if let anime {
                 ToolbarItem(placement: .automatic) {
                     Menu {
-                        Button("Удалить все загрузки тайтла", systemImage: "trash", role: .destructive) {
-                            ShelfHaptics.impact(.medium)
-                            downloads.removeAll(forAnimeID: anime.id)
-                        }
+                        AnimeActionsMenuContent(anime: anime)
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
-                    .accessibilityLabel("Действия с тайтлом")
+                    .accessibilityLabel(L10n.t("Действия с тайтлом", "Anime Actions"))
                 }
             }
         }
@@ -177,11 +175,43 @@ struct DetailView: View {
                                 Text(String(year))
                             }
                             Text("·")
-                            Text("Серий: \(library.resolvedDub(for: anime).sortedEpisodes.count)")
+                            Text(L10n.t(
+                                "Серий: \(library.resolvedDub(for: anime).sortedEpisodes.count)",
+                                "Episodes: \(library.resolvedDub(for: anime).sortedEpisodes.count)"
+                            ))
                         }
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.78))
+
+                        if let summary = ratings.summaries[anime.id], let avg = summary.formattedAverage {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "star.fill")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.yellow)
+                                    Text(avg)
+                                        .font(.caption.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                    Text("/ 10")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.white.opacity(0.6))
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .shelfGlass(.regular, in: Capsule())
+
+                                if !summary.breakdownText.isEmpty {
+                                    Text(summary.breakdownText)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.white.opacity(0.72))
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
                     }
+                }
+                .onAppear {
+                    ratings.loadIfNeeded(for: anime)
                 }
 
                 if let genres = anime.genres, !genres.isEmpty {
@@ -248,9 +278,65 @@ struct DetailView: View {
                     }
                 }
 
-                Text("На полке следующие серии (до \(library.preferences.lookAhead)) загружаются заранее — включая новые.")
+                Text(L10n.t(
+                    "На полке следующие серии (до \(library.preferences.lookAhead)) загружаются заранее — включая новые.",
+                    "On Shelf, upcoming episodes (up to \(library.preferences.lookAhead)) download ahead automatically."
+                ))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    let bookmarkCount = library.bookmarks(forAnimeID: anime.id).count
+                    NavigationLink {
+                        AnimeBookmarksView(anime: anime)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: bookmarkCount > 0 ? "bookmark.fill" : "bookmark")
+                                .foregroundStyle(ShelfStyle.accent)
+                            Text(L10n.t("Закладки", "Bookmarks"))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                            Spacer(minLength: 4)
+                            if bookmarkCount > 0 {
+                                Text("\(bookmarkCount)")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    let hasLocalDownloads = downloads.records.contains { $0.anime.id == anime.id }
+                    if hasLocalDownloads || library.isDownloadProtected(animeID: anime.id) {
+                        let isProtected = library.isDownloadProtected(animeID: anime.id)
+                        Button {
+                            ShelfHaptics.impact(.light)
+                            library.toggleDownloadProtection(animeID: anime.id)
+                        } label: {
+                            Image(systemName: isProtected ? "lock.shield.fill" : "lock.shield")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(isProtected ? ShelfStyle.accent : .white.opacity(0.85))
+                                .frame(width: 44, height: 44)
+                                .shelfGlass(isProtected ? .tinted(ShelfStyle.accent) : .regular, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help(isProtected
+                              ? L10n.t("Загрузки защищены от удаления", "Downloads protected from deletion")
+                              : L10n.t("Защитить загрузки от удаления", "Protect downloads from deletion"))
+                        .accessibilityLabel(isProtected
+                                            ? L10n.t("Снять защиту загрузок", "Disable Download Protection")
+                                            : L10n.t("Защитить загрузки", "Protect Downloads"))
+                    }
+                }
             }
             .padding(.horizontal, 20)
             .padding(.top, 20)

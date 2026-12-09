@@ -13,11 +13,15 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var dubSkipOverrides: [String: CustomSkipOverride] = [:]
     @Published private(set) var mutedNotificationAnimeIDs: Set<Int> = []
     @Published private(set) var watchHistory: [WatchHistoryEntry] = []
+    @Published private(set) var bookmarks: [EpisodeBookmark] = []
+    @Published private(set) var protectedDownloadAnimeIDs: Set<String> = []
 
     private var subscriptionUpdatedAt: [Int: Date] = [:]
     private var deletedSubscriptionDates: [Int: Date] = [:]
     private var preferredDubUpdatedAt: [Int: Date] = [:]
     private var historyClearedAt: Date?
+    private var deletedBookmarkDates: [String: Date] = [:]
+    private var protectedDownloadStates: [String: TimestampedValue<Bool>] = [:]
     @Published var preferences = Preferences() {
         didSet {
             guard !isRestoringSnapshot else { return }
@@ -67,6 +71,9 @@ final class LibraryStore: ObservableObject {
         var deletedSubscriptionDates: [Int: Date]?
         var preferredDubUpdatedAt: [Int: Date]?
         var historyClearedAt: Date?
+        var bookmarks: [EpisodeBookmark]?
+        var deletedBookmarkDates: [String: Date]?
+        var protectedDownloadStates: [String: TimestampedValue<Bool>]?
     }
 
     init(storageName: String = "library.json", startICloudSync: Bool = true) {
@@ -88,6 +95,10 @@ final class LibraryStore: ObservableObject {
             deletedSubscriptionDates = saved.deletedSubscriptionDates ?? [:]
             preferredDubUpdatedAt = saved.preferredDubUpdatedAt ?? [:]
             historyClearedAt = saved.historyClearedAt
+            bookmarks = saved.bookmarks ?? []
+            deletedBookmarkDates = saved.deletedBookmarkDates ?? [:]
+            protectedDownloadStates = saved.protectedDownloadStates ?? [:]
+            protectedDownloadAnimeIDs = Set(protectedDownloadStates.filter { $0.value.value }.keys)
         }
         if watchHistory.isEmpty && !progress.isEmpty && historyClearedAt == nil {
             backfillWatchHistory()
@@ -249,6 +260,85 @@ final class LibraryStore: ObservableObject {
         scheduleICloudSync()
     }
 
+    // MARK: - Bookmarks & Per-Anime Download Protection
+
+    func bookmarks(forAnimeID animeID: Int) -> [EpisodeBookmark] {
+        let key = String(animeID)
+        return bookmarks
+            .filter { $0.animeID == key }
+            .sorted {
+                if $0.episodeNumber != $1.episodeNumber { return $0.episodeNumber < $1.episodeNumber }
+                if abs($0.positionSeconds - $1.positionSeconds) > 0.5 { return $0.positionSeconds < $1.positionSeconds }
+                return $0.createdAt > $1.createdAt
+            }
+    }
+
+    @discardableResult
+    func addBookmark(
+        anime: Anime,
+        episode: Episode,
+        dubName: String?,
+        positionSeconds: Double,
+        note: String? = nil
+    ) -> EpisodeBookmark {
+        let now = Date()
+        let cleanedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bookmark = EpisodeBookmark(
+            animeID: String(anime.id),
+            animeTitle: anime.title,
+            posterURL: anime.posterURL?.absoluteString,
+            episodeID: episode.id,
+            episodeNumber: max(0, Int(episode.ordinal.rounded())),
+            episodeTitle: episode.name,
+            dubName: dubName,
+            positionSeconds: positionSeconds,
+            note: (cleanedNote?.isEmpty == false) ? cleanedNote : nil,
+            createdAt: now,
+            updatedAt: now
+        )
+        bookmarks.insert(bookmark, at: 0)
+        deletedBookmarkDates.removeValue(forKey: bookmark.id)
+        save()
+        scheduleICloudSync()
+        return bookmark
+    }
+
+    func updateBookmarkNote(id: String, note: String?) {
+        guard let index = bookmarks.firstIndex(where: { $0.id == id }) else { return }
+        let cleaned = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        bookmarks[index].note = (cleaned?.isEmpty == false) ? cleaned : nil
+        bookmarks[index].updatedAt = Date()
+        save()
+        scheduleICloudSync()
+    }
+
+    func deleteBookmark(id: String) {
+        bookmarks.removeAll { $0.id == id }
+        deletedBookmarkDates[id] = Date()
+        save()
+        scheduleICloudSync()
+    }
+
+    func isDownloadProtected(animeID: Int) -> Bool {
+        protectedDownloadAnimeIDs.contains(String(animeID))
+    }
+
+    func setDownloadProtected(_ isProtected: Bool, forAnimeID animeID: Int) {
+        let key = String(animeID)
+        protectedDownloadStates[key] = TimestampedValue(value: isProtected, updatedAt: Date())
+        if isProtected {
+            protectedDownloadAnimeIDs.insert(key)
+        } else {
+            protectedDownloadAnimeIDs.remove(key)
+        }
+        save()
+        scheduleICloudSync()
+    }
+
+    func toggleDownloadProtection(animeID: Int) {
+        setDownloadProtected(!isDownloadProtected(animeID: animeID), forAnimeID: animeID)
+    }
+
     private func upsertWatchHistory(
         episodeID: String,
         seconds: Double,
@@ -402,7 +492,10 @@ final class LibraryStore: ObservableObject {
             historyClearedAt: historyClearedAt,
             preferredDubByAnime: dubMap,
             episodeSkipOverrides: episodeSkipOverrides,
-            dubSkipOverrides: dubSkipOverrides
+            dubSkipOverrides: dubSkipOverrides,
+            bookmarks: bookmarks,
+            deletedBookmarkDates: deletedBookmarkDates,
+            protectedDownloadStates: protectedDownloadStates
         )
     }
 
@@ -450,6 +543,10 @@ final class LibraryStore: ObservableObject {
         preferredDubUpdatedAt = newDubDates
         episodeSkipOverrides = merged.episodeSkipOverrides
         dubSkipOverrides = merged.dubSkipOverrides
+        bookmarks = merged.bookmarks
+        deletedBookmarkDates = merged.deletedBookmarkDates
+        protectedDownloadStates = merged.protectedDownloadStates
+        protectedDownloadAnimeIDs = Set(merged.protectedDownloadStates.filter { $0.value.value }.keys)
 
         save()
         fillDownloadWindow()
@@ -628,7 +725,10 @@ final class LibraryStore: ObservableObject {
             subscriptionUpdatedAt: subscriptionUpdatedAt,
             deletedSubscriptionDates: deletedSubscriptionDates,
             preferredDubUpdatedAt: preferredDubUpdatedAt,
-            historyClearedAt: historyClearedAt
+            historyClearedAt: historyClearedAt,
+            bookmarks: bookmarks,
+            deletedBookmarkDates: deletedBookmarkDates,
+            protectedDownloadStates: protectedDownloadStates
         )
         if AniShelfApp.isTesting {
             do {

@@ -333,6 +333,7 @@ struct LibraryView: View {
                     .font(.title3.bold())
                 ForEach(Array(continued.prefix(8))) { item in
                     continueRow(item)
+                        .animeCardContextMenu(for: item.anime)
                 }
             }
         }
@@ -400,6 +401,7 @@ struct LibraryView: View {
                                 scheduleRow(anime: item.subscription.anime, entry: item.entry)
                             }
                             .buttonStyle(.plain)
+                            .animeCardContextMenu(for: item.subscription.anime)
                         }
                     }
                 }

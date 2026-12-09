@@ -207,37 +207,46 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func remove(_ record: DownloadRecord) {
+        guard !LibraryStore.shared.isDownloadProtected(animeID: record.anime.id) else { return }
         suppressedEpisodeIDs.insert(record.id)
         removeRecords(episodeIDs: [record.id])
     }
 
     func removeAll(forAnimeID animeID: Int) {
+        guard !LibraryStore.shared.isDownloadProtected(animeID: animeID) else { return }
         let ids = Set(records.filter { $0.anime.id == animeID }.map(\.id))
         guard !ids.isEmpty else { return }
         for id in ids { suppressedEpisodeIDs.insert(id) }
         removeRecords(episodeIDs: ids)
     }
 
-    func removeAllDownloads() {
-        let allIDs = Set(records.map(\.id))
-        for task in tasks.values {
-            task.cancel()
+    @discardableResult
+    func removeAllDownloads(protectedAnimeIDs: Set<String>? = nil) -> Int {
+        let protected = protectedAnimeIDs ?? LibraryStore.shared.protectedDownloadAnimeIDs
+        let unprotectedRecords = records.filter { !protected.contains(String($0.anime.id)) }
+        let protectedAnimeCount = Set(records.filter { protected.contains(String($0.anime.id)) }.map(\.anime.id)).count
+
+        let unprotectedIDs = Set(unprotectedRecords.map(\.id))
+        for current in unprotectedRecords {
+            if let resolveTask = resolveTasks.removeValue(forKey: current.id) {
+                resolveTask.cancel()
+            }
+            resolvingEpisodeIDs.remove(current.id)
+            if let attempt = current.attemptID {
+                tasks[attempt]?.cancel()
+                tasks.removeValue(forKey: attempt)
+            }
+            deleteAsset(relativePath: current.localPath)
+            deleteAsset(relativePath: current.pendingPath)
         }
-        tasks.removeAll()
-        for task in resolveTasks.values {
-            task.cancel()
+        records.removeAll { unprotectedIDs.contains($0.id) }
+        suppressedEpisodeIDs.formUnion(unprotectedIDs)
+        if protectedAnimeCount == 0 {
+            cleanupOrphanDownloadFiles()
         }
-        resolveTasks.removeAll()
-        resolvingEpisodeIDs.removeAll()
-        for record in records {
-            deleteAsset(relativePath: record.localPath)
-            deleteAsset(relativePath: record.pendingPath)
-        }
-        records.removeAll()
-        suppressedEpisodeIDs.formUnion(allIDs)
-        cleanupOrphanDownloadFiles()
         _ = persist()
         refreshStorageStats()
+        return protectedAnimeCount
     }
 
     func sizeBytes(forEpisodeID episodeID: String) -> Int64 {
@@ -355,15 +364,18 @@ final class DownloadManager: NSObject, ObservableObject {
     func runAutoCleanup(
         now: Date = Date(),
         progress: [String: PlaybackProgress]? = nil,
-        enabled: Bool? = nil
+        enabled: Bool? = nil,
+        protectedAnimeIDs: Set<String>? = nil
     ) {
         let resolvedProgress = progress ?? LibraryStore.shared.progress
         let resolvedEnabled = enabled ?? LibraryStore.shared.preferences.autoCleanupWatched
+        let resolvedProtected = protectedAnimeIDs ?? LibraryStore.shared.protectedDownloadAnimeIDs
         let expired = CleanupPlanner.expiredEpisodeIDs(
             records: records,
             progress: resolvedProgress,
             now: now,
-            enabled: resolvedEnabled
+            enabled: resolvedEnabled,
+            protectedAnimeIDs: resolvedProtected
         )
         guard !expired.isEmpty else { return }
         removeRecords(episodeIDs: expired)

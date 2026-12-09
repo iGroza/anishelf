@@ -529,6 +529,7 @@ enum URLPolicy {
         "api.ani.zip",
         "api.jikan.moe",
         "graphql.anilist.co",
+        "shikimori.one",
         "kodik-add.com",
         "kodik-api.com",
         "kodikplayer.com",
@@ -728,6 +729,7 @@ struct PlaybackSelection: Identifiable {
     var id: String { episode.id }
     var anime: Anime
     var episode: Episode
+    var startAtSeconds: Double? = nil
 }
 
 enum DownloadPlanner {
@@ -786,12 +788,14 @@ enum CleanupPlanner {
         progress: [String: PlaybackProgress],
         now: Date = Date(),
         retentionInterval: TimeInterval = defaultRetentionInterval,
-        enabled: Bool
+        enabled: Bool,
+        protectedAnimeIDs: Set<String> = []
     ) -> Set<String> {
         guard enabled, retentionInterval >= 0 else { return [] }
         let cutoff = now.addingTimeInterval(-retentionInterval)
         var expired = Set<String>()
         for record in records where record.status == .completed {
+            if protectedAnimeIDs.contains(String(record.anime.id)) { continue }
             guard let entry = progress[record.id], entry.completed else { continue }
             let watchedAt = entry.completedAt ?? entry.updatedAt
             if watchedAt <= cutoff {
@@ -868,6 +872,71 @@ struct SyncedSubscription: Codable, Equatable, Sendable {
     var updatedAt: Date
 }
 
+struct EpisodeBookmark: Codable, Identifiable, Equatable, Sendable {
+    var id: String
+    var animeID: String
+    var animeTitle: String
+    var posterURL: String?
+    var episodeID: String
+    var episodeNumber: Int
+    var episodeTitle: String?
+    var dubName: String?
+    var positionSeconds: Double
+    var note: String?
+    var createdAt: Date
+    var updatedAt: Date
+
+    init(
+        id: String = UUID().uuidString,
+        animeID: String,
+        animeTitle: String,
+        posterURL: String? = nil,
+        episodeID: String,
+        episodeNumber: Int,
+        episodeTitle: String? = nil,
+        dubName: String? = nil,
+        positionSeconds: Double,
+        note: String? = nil,
+        createdAt: Date = Date(),
+        updatedAt: Date? = nil
+    ) {
+        self.id = id
+        self.animeID = animeID
+        self.animeTitle = animeTitle
+        self.posterURL = posterURL
+        self.episodeID = episodeID
+        self.episodeNumber = episodeNumber
+        self.episodeTitle = episodeTitle
+        self.dubName = dubName
+        self.positionSeconds = positionSeconds.isFinite ? max(0, positionSeconds) : 0
+        self.note = note
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, animeID, animeTitle, posterURL, episodeID, episodeNumber
+        case episodeTitle, dubName, positionSeconds, note, createdAt, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        animeID = try c.decode(String.self, forKey: .animeID)
+        animeTitle = try c.decode(String.self, forKey: .animeTitle)
+        posterURL = try c.decodeIfPresent(String.self, forKey: .posterURL)
+        episodeID = try c.decode(String.self, forKey: .episodeID)
+        episodeNumber = try c.decode(Int.self, forKey: .episodeNumber)
+        episodeTitle = try c.decodeIfPresent(String.self, forKey: .episodeTitle)
+        dubName = try c.decodeIfPresent(String.self, forKey: .dubName)
+        let pos = try c.decode(Double.self, forKey: .positionSeconds)
+        positionSeconds = pos.isFinite ? max(0, pos) : 0
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? createdAt
+    }
+}
+
 struct ICloudSyncState: Codable, Equatable, Sendable {
     var schemaVersion: Int = 2
     var updatedAt: Date = Date()
@@ -879,6 +948,9 @@ struct ICloudSyncState: Codable, Equatable, Sendable {
     var preferredDubByAnime: [String: TimestampedValue<String>] = [:]
     var episodeSkipOverrides: [String: CustomSkipOverride] = [:]
     var dubSkipOverrides: [String: CustomSkipOverride] = [:]
+    var bookmarks: [EpisodeBookmark] = []
+    var deletedBookmarkDates: [String: Date] = [:]
+    var protectedDownloadStates: [String: TimestampedValue<Bool>] = [:]
 
     var isEmpty: Bool {
         subscriptions.isEmpty
@@ -888,6 +960,9 @@ struct ICloudSyncState: Codable, Equatable, Sendable {
             && preferredDubByAnime.isEmpty
             && episodeSkipOverrides.isEmpty
             && dubSkipOverrides.isEmpty
+            && bookmarks.isEmpty
+            && deletedBookmarkDates.isEmpty
+            && protectedDownloadStates.isEmpty
     }
 
     init(
@@ -900,7 +975,10 @@ struct ICloudSyncState: Codable, Equatable, Sendable {
         historyClearedAt: Date? = nil,
         preferredDubByAnime: [String: TimestampedValue<String>] = [:],
         episodeSkipOverrides: [String: CustomSkipOverride] = [:],
-        dubSkipOverrides: [String: CustomSkipOverride] = [:]
+        dubSkipOverrides: [String: CustomSkipOverride] = [:],
+        bookmarks: [EpisodeBookmark] = [],
+        deletedBookmarkDates: [String: Date] = [:],
+        protectedDownloadStates: [String: TimestampedValue<Bool>] = [:]
     ) {
         self.schemaVersion = schemaVersion
         self.updatedAt = updatedAt
@@ -912,12 +990,16 @@ struct ICloudSyncState: Codable, Equatable, Sendable {
         self.preferredDubByAnime = preferredDubByAnime
         self.episodeSkipOverrides = episodeSkipOverrides
         self.dubSkipOverrides = dubSkipOverrides
+        self.bookmarks = bookmarks
+        self.deletedBookmarkDates = deletedBookmarkDates
+        self.protectedDownloadStates = protectedDownloadStates
     }
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, updatedAt, subscriptions, deletedSubscriptionDates, progress
         case watchHistory, historyClearedAt, preferredDubByAnime
         case episodeSkipOverrides, dubSkipOverrides
+        case bookmarks, deletedBookmarkDates, protectedDownloadStates
     }
 
     init(from decoder: Decoder) throws {
@@ -932,6 +1014,9 @@ struct ICloudSyncState: Codable, Equatable, Sendable {
         preferredDubByAnime = (try? c.decodeIfPresent([String: TimestampedValue<String>].self, forKey: .preferredDubByAnime)) ?? [:]
         episodeSkipOverrides = (try? c.decodeIfPresent([String: CustomSkipOverride].self, forKey: .episodeSkipOverrides)) ?? [:]
         dubSkipOverrides = (try? c.decodeIfPresent([String: CustomSkipOverride].self, forKey: .dubSkipOverrides)) ?? [:]
+        bookmarks = (try? c.decodeIfPresent([EpisodeBookmark].self, forKey: .bookmarks)) ?? []
+        deletedBookmarkDates = (try? c.decodeIfPresent([String: Date].self, forKey: .deletedBookmarkDates)) ?? [:]
+        protectedDownloadStates = (try? c.decodeIfPresent([String: TimestampedValue<Bool>].self, forKey: .protectedDownloadStates)) ?? [:]
     }
 }
 
@@ -1025,6 +1110,48 @@ enum CloudStateMerger {
             mergedDubSkips[key] = value
         }
 
+        // 7. Bookmarks + deletedBookmarkDates tombstones
+        var bookmarkTombstones = local.deletedBookmarkDates
+        for (id, remoteDate) in remote.deletedBookmarkDates {
+            if let existing = bookmarkTombstones[id] {
+                if remoteDate > existing { bookmarkTombstones[id] = remoteDate }
+            } else {
+                bookmarkTombstones[id] = remoteDate
+            }
+        }
+        var bookmarksByID: [String: EpisodeBookmark] = [:]
+        for bm in local.bookmarks + remote.bookmarks {
+            if let existing = bookmarksByID[bm.id] {
+                if bm.updatedAt > existing.updatedAt {
+                    bookmarksByID[bm.id] = bm
+                }
+            } else {
+                bookmarksByID[bm.id] = bm
+            }
+        }
+        for (id, deletedAt) in bookmarkTombstones {
+            if let bm = bookmarksByID[id] {
+                if deletedAt > bm.updatedAt {
+                    bookmarksByID.removeValue(forKey: id)
+                } else {
+                    bookmarkTombstones.removeValue(forKey: id)
+                }
+            }
+        }
+        let mergedBookmarks = bookmarksByID.values.sorted { $0.createdAt > $1.createdAt }
+
+        // 8. Protected download anime IDs by newest updatedAt
+        var mergedProtected = local.protectedDownloadStates
+        for (key, remoteState) in remote.protectedDownloadStates {
+            if let localState = mergedProtected[key] {
+                if remoteState.updatedAt > localState.updatedAt {
+                    mergedProtected[key] = remoteState
+                }
+            } else {
+                mergedProtected[key] = remoteState
+            }
+        }
+
         return ICloudSyncState(
             schemaVersion: 2,
             updatedAt: max(local.updatedAt, remote.updatedAt),
@@ -1035,7 +1162,10 @@ enum CloudStateMerger {
             historyClearedAt: clearedAt,
             preferredDubByAnime: mergedDubs,
             episodeSkipOverrides: mergedEpSkips,
-            dubSkipOverrides: mergedDubSkips
+            dubSkipOverrides: mergedDubSkips,
+            bookmarks: mergedBookmarks,
+            deletedBookmarkDates: bookmarkTombstones,
+            protectedDownloadStates: mergedProtected
         )
     }
 }

@@ -27,11 +27,14 @@ final class PlaybackSession: ObservableObject {
     func play(_ selection: PlaybackSelection, autoStart: Bool = true) {
         if let existing = controller, presentation != .hidden {
             if existing.anime.id == selection.anime.id && existing.episode.id == selection.episode.id {
+                if let startAt = selection.startAtSeconds {
+                    existing.seek(startAt)
+                }
                 expand()
                 return
             }
             if existing.anime.id == selection.anime.id {
-                existing.selectEpisode(selection.episode)
+                existing.selectEpisode(selection.episode, at: selection.startAtSeconds)
                 expand()
                 return
             }
@@ -56,7 +59,7 @@ final class PlaybackSession: ObservableObject {
         presentation = .expanded
 
         if autoStart {
-            newController.start()
+            newController.start(at: selection.startAtSeconds)
         }
     }
 

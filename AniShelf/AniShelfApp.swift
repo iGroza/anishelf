@@ -19,6 +19,7 @@ struct AniShelfApp: App {
                 .environmentObject(ICloudProgressSync.shared)
                 .environmentObject(PlaybackSession.shared)
                 .environmentObject(EpisodeNotificationService.shared)
+                .environmentObject(RatingsStore.shared)
                 .preferredColorScheme(.dark)
                 .task {
                     guard !Self.isTesting else { return }

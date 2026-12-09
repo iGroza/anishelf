@@ -6,6 +6,7 @@ struct DownloadsView: View {
     @State private var selection: PlaybackSelection?
     @State private var confirmDeleteAll = false
     @State private var animePendingDelete: Anime?
+    @State private var protectedKeptNotice: String?
 
     private var grouped: [(anime: Anime, records: [DownloadRecord])] {
         Dictionary(grouping: downloads.records, by: { $0.anime.id })
@@ -58,18 +59,31 @@ struct DownloadsView: View {
 
             ForEach(grouped, id: \.anime.id) { group in
                 Section {
+                    let isProtected = library.isDownloadProtected(animeID: group.anime.id)
                     ForEach(group.records) { record in
-                        row(record)
+                        row(record, isProtected: isProtected)
                             .listRowBackground(ShelfStyle.card)
                             .swipeActions(edge: .trailing) {
-                                Button("Удалить", systemImage: "trash", role: .destructive) {
-                                    ShelfHaptics.impact(.light)
-                                    downloads.remove(record)
+                                if !isProtected {
+                                    Button(L10n.t("Удалить", "Delete"), systemImage: "trash", role: .destructive) {
+                                        ShelfHaptics.impact(.light)
+                                        downloads.remove(record)
+                                    }
                                 }
                             }
                     }
+                    if isProtected {
+                        Label(
+                            L10n.t("Снимите защиту для удаления", "Disable protection to delete"),
+                            systemImage: "lock.shield.fill"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(ShelfStyle.accent)
+                        .listRowBackground(ShelfStyle.card.opacity(0.6))
+                    }
                 } header: {
-                    HStack {
+                    let isProtected = library.isDownloadProtected(animeID: group.anime.id)
+                    HStack(spacing: 10) {
                         NavigationLink { DetailView(animeID: group.anime.id) } label: {
                             Text(group.anime.title)
                                 .font(.subheadline.weight(.semibold))
@@ -82,15 +96,32 @@ struct DownloadsView: View {
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
+                        Button {
+                            ShelfHaptics.impact(.light)
+                            library.toggleDownloadProtection(animeID: group.anime.id)
+                        } label: {
+                            Image(systemName: isProtected ? "lock.shield.fill" : "lock.shield")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(isProtected ? ShelfStyle.accent : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(isProtected
+                              ? L10n.t("Защищено от удаления (нажмите, чтобы снять)", "Protected from deletion (tap to disable)")
+                              : L10n.t("Защитить загрузки от удаления", "Protect downloads from deletion"))
+                        .accessibilityLabel(isProtected
+                                            ? L10n.t("Снять защиту: \(group.anime.title)", "Disable protection: \(group.anime.title)")
+                                            : L10n.t("Защитить: \(group.anime.title)", "Protect: \(group.anime.title)"))
+
                         Button(role: .destructive) {
                             animePendingDelete = group.anime
                         } label: {
                             Image(systemName: "trash")
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(isProtected ? Color.secondary.opacity(0.4) : Color.orange)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Удалить все загрузки: \(group.anime.title)")
+                        .disabled(isProtected)
+                        .accessibilityLabel(L10n.t("Удалить все загрузки: \(group.anime.title)", "Delete all downloads: \(group.anime.title)"))
                     }
                     .textCase(nil)
                 }
@@ -111,17 +142,28 @@ struct DownloadsView: View {
         .onAppear { downloads.refreshStorageStats() }
         .playerPresentation(selection: $selection)
         .confirmationDialog(
-            "Удалить все загрузки?",
+            L10n.t("Удалить все загрузки?", "Delete All Downloads?"),
             isPresented: $confirmDeleteAll,
             titleVisibility: .visible
         ) {
-            Button("Удалить все загрузки", role: .destructive) {
+            Button(L10n.t("Удалить все загрузки", "Delete All Downloads"), role: .destructive) {
                 ShelfHaptics.impact(.medium)
-                downloads.removeAllDownloads()
+                let kept = downloads.removeAllDownloads()
+                if kept > 0 {
+                    protectedKeptNotice = L10n.t(
+                        "Защищённые тайтлы сохранены (\(kept)).",
+                        "Protected titles were kept (\(kept))."
+                    )
+                } else {
+                    protectedKeptNotice = nil
+                }
             }
-            Button("Отмена", role: .cancel) {}
+            Button(L10n.t("Отмена", "Cancel"), role: .cancel) {}
         } message: {
-            Text("Активные загрузки будут отменены, а все скачанные серии (\(DownloadStorageCalculator.formatted(downloads.totalDownloadedBytes))) удалены с устройства.")
+            Text(L10n.t(
+                "Незащищённые загрузки будут удалены с устройства. Защищённые тайтлы останутся нетронутыми.",
+                "Unprotected downloads will be removed from this device. Protected titles will be kept."
+            ))
         }
         .confirmationDialog(
             "Удалить загрузки тайтла?",
@@ -186,6 +228,11 @@ struct DownloadsView: View {
                 .shelfGlassButton()
                 .tint(.orange)
             }
+            if let notice = protectedKeptNotice {
+                Label(notice, systemImage: "lock.shield.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ShelfStyle.accent)
+            }
         }
         .padding(16)
         .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -241,7 +288,7 @@ struct DownloadsView: View {
         )
     }
 
-    private func row(_ record: DownloadRecord) -> some View {
+    private func row(_ record: DownloadRecord, isProtected: Bool) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 12) {
                 Image(systemName: symbol(record.status))
@@ -323,12 +370,16 @@ struct DownloadsView: View {
         .padding(.vertical, 6)
         .contextMenu {
             if record.status == .failed {
-                Button("Повторить загрузку", systemImage: "arrow.clockwise") {
+                Button(L10n.t("Повторить загрузку", "Retry Download"), systemImage: "arrow.clockwise") {
                     downloads.retry(record)
                 }
             }
-            Button("Удалить загрузку", systemImage: "trash", role: .destructive) {
-                downloads.remove(record)
+            if isProtected {
+                Label(L10n.t("Снимите защиту для удаления", "Disable protection to delete"), systemImage: "lock.shield.fill")
+            } else {
+                Button(L10n.t("Удалить загрузку", "Delete Download"), systemImage: "trash", role: .destructive) {
+                    downloads.remove(record)
+                }
             }
         }
     }
