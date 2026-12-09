@@ -12,15 +12,21 @@ enum ICloudSyncStatus: Equatable {
     var title: String {
         switch self {
         case .unavailable:
-            return "Локальный режим (iCloud недоступен)"
+            return L10n.t(
+                "iCloud Drive недоступен в этой сборке или аккаунте",
+                "iCloud Drive unavailable on this build / Apple ID"
+            )
         case .idle:
-            return "iCloud Drive подключён"
+            return L10n.t("iCloud Drive подключён", "iCloud Drive connected")
         case .syncing:
-            return "Синхронизация…"
+            return L10n.t("Синхронизация…", "Syncing…")
         case .synced(let date):
-            return "Синхронизировано · \(date.formatted(date: .abbreviated, time: .shortened))"
+            return L10n.t(
+                "Синхронизировано · \(date.formatted(date: .abbreviated, time: .shortened))",
+                "Synced · \(date.formatted(date: .abbreviated, time: .shortened))"
+            )
         case .error(let message):
-            return "Ошибка: \(message)"
+            return L10n.t("Ошибка: \(message)", "Error: \(message)")
         }
     }
 
@@ -82,8 +88,11 @@ final class ICloudProgressSync: NSObject, ObservableObject {
 
     func configureContainer() async {
         unregisterPresenter()
-        let resolvedURL: URL? = await Task.detached(priority: .utility) { [fileName] in
-            guard let root = FileManager.default.url(forUbiquityContainerIdentifier: nil) else {
+        let explicitContainerID = Bundle.main.bundleIdentifier.map { "iCloud.\($0)" }
+        let resolvedURL: URL? = await Task.detached(priority: .utility) { [fileName, explicitContainerID] in
+            let root = FileManager.default.url(forUbiquityContainerIdentifier: nil)
+                ?? explicitContainerID.flatMap { FileManager.default.url(forUbiquityContainerIdentifier: $0) }
+            guard let root else {
                 return nil
             }
             let docs = root.appendingPathComponent("Documents", isDirectory: true)

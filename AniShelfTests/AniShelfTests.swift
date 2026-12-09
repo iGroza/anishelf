@@ -1530,13 +1530,26 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(SkipKind.opening.buttonTitle, "Пропустить опенинг")
         XCTAssertEqual(SkipKind.ending.buttonTitle, "Пропустить эндинг")
 
-        // Verify all 8 curated accent themes have distinct IDs and non-empty localized titles
-        XCTAssertEqual(AppAccentTheme.allCases.count, 8)
+        // Verify all 16 curated accent themes have distinct IDs and non-empty localized titles
+        XCTAssertEqual(AppAccentTheme.allCases.count, 16)
         for theme in AppAccentTheme.allCases {
             XCTAssertFalse(theme.displayTitle.isEmpty)
             _ = theme.color
             _ = theme.secondaryColor
         }
+
+        // Verify English notification copy when L10n is set to .en
+        L10n.currentLanguage = .en
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var show = makeAnime(id: 777, episodes: [])
+        show.name = AnimeName(main: "One Piece", english: "One Piece")
+        let alerts = EpisodeNotificationPlanner.plannedAiringAlerts(
+            subscriptions: [Subscription(anime: show)],
+            airingByAnime: [777: NextAiringInfo(episode: 1181, airingAt: now.timeIntervalSince1970 + 3600)],
+            now: now
+        )
+        XCTAssertEqual(alerts.first?.title, "New Episode Airing: One Piece")
+        XCTAssertEqual(alerts.first?.body, "Episode 1181 is airing now")
     }
 
     func testImageLoaderMemoryEvictionIsSafe() async {

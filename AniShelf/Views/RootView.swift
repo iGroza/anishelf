@@ -114,6 +114,20 @@ struct RootView: View {
             catalogPath = NavigationPath([animeID])
             notifications.pendingOpenAnimeID = nil
         }
+        #if os(iOS)
+        .accessibilityAction(.magicTap) {
+            handleMagicTap()
+        }
+        #endif
+    }
+
+    private func handleMagicTap() {
+        ShelfHaptics.impact(.medium)
+        if let active = playbackSession.controller {
+            active.togglePlayPause()
+        } else if let current = latestContinueWatching {
+            playbackSession.play(current.selection)
+        }
     }
 
     private var shouldShowFallbackMiniPlayer: Bool {
@@ -260,9 +274,19 @@ struct RootView: View {
             catalogPath = NavigationPath([animeID])
         case "downloads":
             if let anime = try? await AnimeAPI.shared.detail(id: animeID) {
+                #if DEBUG
+                if args.contains("-anishelf-demo-completed") {
+                    downloads.seedDemoCompletedRecords(anime: anime, episodes: Array(anime.sortedEpisodes.prefix(3)))
+                } else {
+                    for ep in anime.sortedEpisodes.prefix(3) {
+                        downloads.enqueue(anime: anime, episode: ep, automatic: false)
+                    }
+                }
+                #else
                 for ep in anime.sortedEpisodes.prefix(3) {
                     downloads.enqueue(anime: anime, episode: ep, automatic: false)
                 }
+                #endif
             }
             selectedTab = .downloads
             iOSTab = .downloads

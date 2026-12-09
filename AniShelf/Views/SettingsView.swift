@@ -48,36 +48,51 @@ struct SettingsView: View {
                             .foregroundStyle(library.accentColor)
                     }
 
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 38), spacing: 10)], spacing: 10) {
-                        ForEach(AppAccentTheme.allCases) { theme in
-                            let isSelected = library.preferences.accentTheme == theme
-                            Button {
-                                ShelfHaptics.impact(.light)
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                    library.preferences.accentTheme = theme
-                                }
-                            } label: {
-                                ZStack {
-                                    Circle()
-                                        .fill(theme.color)
-                                        .frame(width: 34, height: 34)
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(Color.white.opacity(isSelected ? 0.95 : 0.25), lineWidth: isSelected ? 2.5 : 1)
-                                        )
-                                        .shadow(color: theme.color.opacity(isSelected ? 0.55 : 0.2), radius: isSelected ? 6 : 2)
-                                    if isSelected {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.weight(.bold))
-                                            .foregroundStyle(.white)
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        HStack(spacing: 12) {
+                            ForEach(AppAccentTheme.allCases) { theme in
+                                let isSelected = library.preferences.accentTheme == theme
+                                Button {
+                                    ShelfHaptics.impact(.light)
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                        library.preferences.accentTheme = theme
                                     }
+                                } label: {
+                                    VStack(spacing: 5) {
+                                        ZStack {
+                                            Circle()
+                                                .fill(theme.color)
+                                                .frame(width: 36, height: 36)
+                                                .overlay(
+                                                    Circle()
+                                                        .strokeBorder(
+                                                            Color.white.opacity(isSelected ? 0.95 : 0.22),
+                                                            lineWidth: isSelected ? 2.5 : 1
+                                                        )
+                                                )
+                                                .shadow(color: theme.color.opacity(isSelected ? 0.55 : 0.2), radius: isSelected ? 6 : 2)
+                                            if isSelected {
+                                                Image(systemName: "checkmark")
+                                                    .font(.caption.weight(.bold))
+                                                    .foregroundStyle(.white)
+                                            }
+                                        }
+                                        Text(theme.displayTitle)
+                                            .font(.caption2.weight(isSelected ? .semibold : .regular))
+                                            .foregroundStyle(isSelected ? .white : .secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(minWidth: 54)
+                                    .padding(.vertical, 4)
                                 }
-                                .frame(width: 40, height: 40)
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(theme.displayTitle)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(theme.displayTitle)
                         }
+                        .padding(.horizontal, 2)
+                        .padding(.bottom, 8)
                     }
+                    .scrollIndicators(.visible)
                 }
                 .padding(.vertical, 4)
             } header: {
@@ -205,7 +220,9 @@ struct SettingsView: View {
             .listRowBackground(ShelfStyle.card)
 
             Section {
+                #if os(iOS)
                 Toggle(L10n.t("Загрузка по сотовой сети", "Cellular Downloads"), isOn: $library.preferences.allowsCellular)
+                #endif
                 Stepper(value: $library.preferences.lookAhead, in: 1...200) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(L10n.t("Серий вперёд: \(library.preferences.lookAhead)", "Look-Ahead Episodes: \(library.preferences.lookAhead)"))
@@ -217,11 +234,11 @@ struct SettingsView: View {
                 Slider(
                     value: Binding(
                         get: { Double(library.preferences.lookAhead) },
-                        set: { library.preferences.lookAhead = Int($0) }
+                        set: { library.preferences.lookAhead = min(max(Int($0.rounded()), 1), 200) }
                     ),
-                    in: 1...200,
-                    step: 1
+                    in: 1...200
                 )
+                .labelsHidden()
                 .accessibilityLabel(L10n.t("Количество серий для автозагрузки", "Look-ahead download count"))
                 .accessibilityValue("\(library.preferences.lookAhead)")
 

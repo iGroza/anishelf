@@ -83,6 +83,7 @@ struct LibraryView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .padding(.top, 4)
                 }
 
                 if section == .schedule {
@@ -92,7 +93,10 @@ struct LibraryView: View {
                 }
 
                 if let lastChecked = library.lastChecked {
-                    Text("Обновлено \(lastChecked.formatted(date: .abbreviated, time: .shortened))")
+                    Text(L10n.t(
+                        "Обновлено \(lastChecked.formatted(date: .abbreviated, time: .shortened))",
+                        "Updated \(lastChecked.formatted(date: .abbreviated, time: .shortened))"
+                    ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -151,7 +155,7 @@ struct LibraryView: View {
                 ))
             )
         } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 16)], spacing: 20) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 16, alignment: .top)], spacing: 20) {
                 ForEach(library.subscriptions) { subscription in
                     let badge = releaseEntry(for: subscription.anime)?.badgeText
                     NavigationLink { DetailView(animeID: subscription.id) } label: {
@@ -159,7 +163,7 @@ struct LibraryView: View {
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
-                        Button("Убрать с полки", systemImage: "minus.circle", role: .destructive) {
+                        Button(L10n.t("Убрать с полки", "Remove from Shelf"), systemImage: "minus.circle", role: .destructive) {
                             ShelfHaptics.impact(.light)
                             library.unsubscribe(subscription.id)
                             downloads.cancelAutomatic(animeID: subscription.id)

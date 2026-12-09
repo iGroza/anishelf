@@ -107,7 +107,7 @@ struct CatalogView: View {
     @State private var section: CatalogSection = .all
     @Namespace private var filterNamespace
 
-    private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 16)]
+    private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 16, alignment: .top)]
 
     private var queryKey: String {
         "\(section.rawValue)|\(search)"

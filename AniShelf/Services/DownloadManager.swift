@@ -138,6 +138,42 @@ final class DownloadManager: NSObject, ObservableObject {
         enqueueBatch(anime: anime, episodes: [episode], automatic: automatic)
     }
 
+    #if DEBUG
+    func seedDemoCompletedRecords(anime: Anime, episodes: [Episode]) {
+        let fm = FileManager.default
+        let demoDir = URL(fileURLWithPath: Self.libraryRootPath, isDirectory: true)
+            .appendingPathComponent("com.apple.UserManagedAssets.Demo", isDirectory: true)
+        try? fm.createDirectory(at: demoDir, withIntermediateDirectories: true)
+        let metadata = Self.sanitizedMetadata(anime)
+        records.removeAll()
+        let sampleSizes: [Int] = [312_480_000, 298_120_000, 324_900_000]
+        for (idx, ep) in episodes.enumerated() {
+            let fileURL = demoDir.appendingPathComponent("demo_\(idx + 1).movpkg")
+            if !fm.fileExists(atPath: fileURL.path) {
+                let smallPayload = Data(repeating: 0x41, count: 4096)
+                try? smallPayload.write(to: fileURL)
+            }
+            let rel = "Library/com.apple.UserManagedAssets.Demo/demo_\(idx + 1).movpkg"
+            records.append(
+                DownloadRecord(
+                    id: ep.id,
+                    anime: metadata,
+                    episode: ep,
+                    status: .completed,
+                    progress: 1,
+                    error: nil,
+                    localPath: rel,
+                    automatic: false,
+                    quality: .p1080
+                )
+            )
+            episodeSizes[ep.id] = Int64(sampleSizes[idx % sampleSizes.count])
+        }
+        totalDownloadedBytes = episodeSizes.values.reduce(0, +)
+        deviceFreeBytes = DownloadStorageCalculator.deviceFreeSpaceBytes()
+    }
+    #endif
+
     func enqueueBatch(anime: Anime, episodes: [Episode], automatic: Bool = false) {
         guard !episodes.isEmpty else { return }
         let quality = LibraryStore.shared.preferences.quality

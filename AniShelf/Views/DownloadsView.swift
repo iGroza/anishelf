@@ -196,7 +196,7 @@ struct DownloadsView: View {
         return ShelfGlassContainer(spacing: 8) {
             HStack(spacing: 8) {
                 if counts.active > 0 {
-                    Label("В работе: \(counts.active)", systemImage: "arrow.down.circle")
+                    Label(L10n.t("В работе: \(counts.active)", "Active: \(counts.active)"), systemImage: "arrow.down.circle")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
@@ -204,7 +204,7 @@ struct DownloadsView: View {
                         .shelfGlass(.tinted(ShelfStyle.accentSecondary), in: Capsule())
                 }
                 if counts.completed > 0 {
-                    Label("Готово: \(counts.completed)", systemImage: "checkmark.circle.fill")
+                    Label(L10n.t("Готово: \(counts.completed)", "Ready: \(counts.completed)"), systemImage: "checkmark.circle.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
@@ -212,7 +212,7 @@ struct DownloadsView: View {
                         .shelfGlass(.tinted(ShelfStyle.accent), in: Capsule())
                 }
                 if counts.failed > 0 {
-                    Label("Ошибок: \(counts.failed)", systemImage: "exclamationmark.circle")
+                    Label(L10n.t("Ошибок: \(counts.failed)", "Failed: \(counts.failed)"), systemImage: "exclamationmark.circle")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
@@ -225,11 +225,20 @@ struct DownloadsView: View {
     }
 
     private var footerNote: String {
-        let base = "Одновременно загружается до 2 серий. Загруженные видео хранятся локально и не выгружаются в iCloud."
+        let base = L10n.t(
+            "Одновременно загружается до 2 серий. Загруженные видео хранятся локально и не выгружаются в iCloud.",
+            "Up to 2 episodes download concurrently. Downloaded videos stay on-device and are excluded from iCloud backups."
+        )
         if library.preferences.autoCleanupWatched {
-            return base + " Автоочистка включена: просмотренные серии удаляются через 1 день."
+            return base + L10n.t(
+                " Автоочистка включена: просмотренные серии удаляются через 1 день.",
+                " Auto-cleanup is on: watched episodes are removed after 1 day."
+            )
         }
-        return base + " Автоочистка выключена: скачанные серии хранятся, пока вы не удалите их вручную."
+        return base + L10n.t(
+            " Автоочистка выключена: скачанные серии хранятся, пока вы не удалите их вручную.",
+            " Auto-cleanup is off: downloaded episodes stay until you delete them."
+        )
     }
 
     private func row(_ record: DownloadRecord) -> some View {

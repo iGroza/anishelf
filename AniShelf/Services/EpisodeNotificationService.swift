@@ -65,12 +65,21 @@ enum EpisodeNotificationPlanner {
                         || trimmedName.caseInsensitiveCompare("Серия \(ordText)") == .orderedSame
                         || trimmedName.caseInsensitiveCompare("Episode \(ordText)") == .orderedSame
                     if isRedundantName {
-                        body = "Серия \(ordText) уже доступна\(dubSuffix)"
+                        body = L10n.t(
+                            "Серия \(ordText) уже доступна\(dubSuffix)",
+                            "Episode \(ordText) is now available\(dubSuffix)"
+                        )
                     } else {
-                        body = "Серия \(ordText) «\(trimmedName)» уже доступна\(dubSuffix)"
+                        body = L10n.t(
+                            "Серия \(ordText) «\(trimmedName)» уже доступна\(dubSuffix)",
+                            "Episode \(ordText) \"\(trimmedName)\" is now available\(dubSuffix)"
+                        )
                     }
                 } else {
-                    body = "Вышло \(newEpisodes.count) новых серий (до \(maxOrdText)-й)\(dubSuffix)"
+                    body = L10n.t(
+                        "Вышло \(newEpisodes.count) новых серий (до \(maxOrdText)-й)\(dubSuffix)",
+                        "\(newEpisodes.count) new episodes available (up to Ep. \(maxOrdText))\(dubSuffix)"
+                    )
                 }
 
                 planned.append(
@@ -78,7 +87,7 @@ enum EpisodeNotificationPlanner {
                         identifier: "anishelf.new.\(subscription.id).\(newMax)",
                         animeID: subscription.id,
                         episodeOrdinal: newMax,
-                        title: "Новая серия: \(subscription.anime.title)",
+                        title: L10n.t("Новая серия: \(subscription.anime.title)", "New Episode: \(subscription.anime.title)"),
                         body: body
                     )
                 )
@@ -105,8 +114,8 @@ enum EpisodeNotificationPlanner {
                     identifier: "anishelf.airing.\(subscription.id).\(airing.episode)",
                     animeID: subscription.id,
                     episode: airing.episode,
-                    title: "Выходит новая серия: \(subscription.anime.title)",
-                    body: "Серия \(airing.episode) выходит по расписанию",
+                    title: L10n.t("Выходит новая серия: \(subscription.anime.title)", "New Episode Airing: \(subscription.anime.title)"),
+                    body: L10n.t("Серия \(airing.episode) выходит по расписанию", "Episode \(airing.episode) is airing now"),
                     fireDate: airing.airingDate
                 )
             )
@@ -270,7 +279,7 @@ final class EpisodeNotificationService: NSObject, ObservableObject, UNUserNotifi
 
         let content = UNMutableNotificationContent()
         content.title = "AniShelf"
-        content.body = "Уведомления о новых сериях работают!"
+        content.body = L10n.t("Уведомления о новых сериях работают!", "New episode notifications are working!")
         content.sound = .default
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 3, repeats: false)
         let request = UNNotificationRequest(identifier: "anishelf.test", content: content, trigger: trigger)

@@ -1720,6 +1720,12 @@ struct PlayerView: View {
                 playback.handleForegroundReturn()
             }
         }
+        #if os(iOS)
+        .accessibilityAction(.magicTap) {
+            ShelfHaptics.impact(.medium)
+            playback.togglePlayPause()
+        }
+        #endif
         #if os(macOS)
         .focusable()
         .onKeyPress(.space) {
