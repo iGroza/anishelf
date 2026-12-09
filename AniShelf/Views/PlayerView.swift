@@ -61,7 +61,6 @@ final class PlaybackController: NSObject, ObservableObject {
         return time
     }
 
-    @Published var autoPlayCountdown: Int?
     @Published var seekFeedback: String?
     @Published var skipPillPhase: SkipPillPhase = .hidden
     @Published var longPressScrub: LongPressScrubState?
@@ -89,7 +88,6 @@ final class PlaybackController: NSObject, ObservableObject {
     private var lastSaved = Date.distantPast
     private var generation = UUID()
     private var activeSeekToken: UUID?
-    private var countdownTask: Task<Void, Never>?
     private var feedbackTask: Task<Void, Never>?
     private var autoHideControlsTask: Task<Void, Never>?
     private var reverseScrubTask: Task<Void, Never>?
@@ -433,7 +431,6 @@ final class PlaybackController: NSObject, ObservableObject {
 
     func start(at position: Double? = nil, isRecovery: Bool = false) {
         error = nil
-        cancelAutoPlayCountdown()
         stopLongPressScrub()
         detachObservers()
         stallWatchdogTask?.cancel()
@@ -742,7 +739,6 @@ final class PlaybackController: NSObject, ObservableObject {
             }
         case .ending:
             autoTriggeredEndingEpisodeID = episode.id
-            cancelAutoPlayCountdown()
             if let target, duration > 0, target < duration - 2 {
                 seek(target)
             } else if next != nil {
@@ -759,34 +755,13 @@ final class PlaybackController: NSObject, ObservableObject {
         }
     }
 
-    private func handleEpisodeFinished() {
+    func handleEpisodeFinished() {
         save(completed: true)
         if LibraryStore.shared.preferences.autoPlayNext, next != nil {
-            if autoPlayCountdown == nil {
-                startAutoPlayCountdown()
-            }
+            playNext()
+        } else {
+            controlsVisible = true
         }
-    }
-
-    func startAutoPlayCountdown() {
-        cancelAutoPlayCountdown()
-        autoPlayCountdown = 4
-        countdownTask = Task { [weak self] in
-            for remaining in stride(from: 4, through: 1, by: -1) {
-                guard let self, !Task.isCancelled else { return }
-                self.autoPlayCountdown = remaining
-                try? await Task.sleep(for: .seconds(1))
-            }
-            guard let self, !Task.isCancelled else { return }
-            self.autoPlayCountdown = nil
-            self.playNext()
-        }
-    }
-
-    func cancelAutoPlayCountdown() {
-        countdownTask?.cancel()
-        countdownTask = nil
-        autoPlayCountdown = nil
     }
 
     // MARK: - Controls & Gestures
@@ -1016,7 +991,6 @@ final class PlaybackController: NSObject, ObservableObject {
 
     func selectEpisode(_ target: Episode, at position: Double? = nil) {
         guard target.id != episode.id else { return }
-        cancelAutoPlayCountdown()
         save()
         episode = target
         time = 0
@@ -1093,7 +1067,6 @@ final class PlaybackController: NSObject, ObservableObject {
 
     func stop(force: Bool = false) {
         save()
-        cancelAutoPlayCountdown()
         stopLongPressScrub()
         resetMultiTap()
         feedbackTask?.cancel()
@@ -1561,7 +1534,7 @@ struct PlayerView: View {
             }
 
             // Native Liquid Glass skip pill with animated left-to-right progress fill & inline cancel (xmark).
-            if let kind = playback.skipPillPhase.kind, playback.autoPlayCountdown == nil {
+            if let kind = playback.skipPillPhase.kind {
                 VStack {
                     Spacer()
                     HStack {
@@ -1614,38 +1587,6 @@ struct PlayerView: View {
                     }
                 }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
-            }
-
-            // Zero-tap next-episode countdown card.
-            if let remaining = playback.autoPlayCountdown, let nextEpisode = playback.next {
-                VStack(spacing: 14) {
-                    Text("Следующая серия через \(remaining)…")
-                        .font(.headline)
-                    Text(nextEpisode.title)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.center)
-                    ShelfGlassContainer(spacing: 12) {
-                        HStack(spacing: 12) {
-                            Button("Отмена") {
-                                playback.cancelAutoPlayCountdown()
-                            }
-                            .shelfGlassButton()
-
-                            Button("Смотреть сейчас") {
-                                playback.playNext()
-                            }
-                            .shelfGlassButton(prominent: true)
-                            .tint(ShelfStyle.accent)
-                            .foregroundStyle(ShelfStyle.background)
-                        }
-                    }
-                }
-                .padding(24)
-                .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                .padding()
-                .transition(.scale(scale: 0.94).combined(with: .opacity))
             }
 
             // Stalled stream HUD with manual reload option.

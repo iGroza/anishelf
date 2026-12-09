@@ -1146,26 +1146,34 @@ final class AniShelfTests: XCTestCase {
         let ep2 = makeEpisode(id: "skip-ed-2", ordinal: 2, duration: 1440)
         let anime = makeAnime(id: 5060, episodes: [ep1, ep2])
 
-        // Case 1: Post-credits exist (target < duration - 2) -> seeks directly, stays on ep1, no countdown popup
+        // Case 1: Post-credits exist (target < duration - 2) -> seeks directly, stays on ep1
         let postCreditsController = PlaybackController(selection: PlaybackSelection(anime: anime, episode: ep1))
         postCreditsController.duration = 1440
         postCreditsController.skipPillPhase = .manualOnly(kind: .ending, target: 1380)
         postCreditsController.performSkipPillAction()
         XCTAssertEqual(postCreditsController.episode.id, ep1.id)
         XCTAssertEqual(postCreditsController.time, 1380, accuracy: 0.01)
-        XCTAssertNil(postCreditsController.autoPlayCountdown)
         postCreditsController.stop(force: true)
 
-        // Case 2: No post-credits & next episode exists -> immediately advances to ep2 with zero confirmation popup
+        // Case 2: No post-credits & next episode exists -> immediately advances to ep2 with zero popup
         let advanceController = PlaybackController(selection: PlaybackSelection(anime: anime, episode: ep1))
         advanceController.duration = 1440
         advanceController.skipPillPhase = .manualOnly(kind: .ending, target: 1440)
         advanceController.performSkipPillAction()
         XCTAssertEqual(advanceController.episode.id, ep2.id, "Skipping ending should immediately play next episode")
-        XCTAssertNil(advanceController.autoPlayCountdown, "Ending skip must never trigger autoPlayCountdown popup")
         advanceController.stop(force: true)
 
-        // Case 3: Last episode (next == nil) -> invokes onPlaybackEndedClose cleanly without countdown popup
+        // Case 3: Natural end-of-episode with autoPlayNext ON -> immediately plays next episode with zero popup
+        let prevAutoPlay = LibraryStore.shared.preferences.autoPlayNext
+        LibraryStore.shared.preferences.autoPlayNext = true
+        defer { LibraryStore.shared.preferences.autoPlayNext = prevAutoPlay }
+        let naturalEndController = PlaybackController(selection: PlaybackSelection(anime: anime, episode: ep1))
+        naturalEndController.duration = 1440
+        naturalEndController.handleEpisodeFinished()
+        XCTAssertEqual(naturalEndController.episode.id, ep2.id, "Natural episode finish with autoPlayNext ON should immediately advance")
+        naturalEndController.stop(force: true)
+
+        // Case 4: Last episode (next == nil) -> invokes onPlaybackEndedClose cleanly
         var didClose = false
         let lastEpController = PlaybackController(selection: PlaybackSelection(anime: anime, episode: ep2))
         lastEpController.duration = 1440
@@ -1173,7 +1181,6 @@ final class AniShelfTests: XCTestCase {
         lastEpController.skipPillPhase = .autoCountdown(kind: .ending, target: 1440, progress: 1.0)
         lastEpController.performSkipPillAction()
         XCTAssertTrue(didClose, "Skipping ending on the last episode should close cleanly")
-        XCTAssertNil(lastEpController.autoPlayCountdown)
         lastEpController.stop(force: true)
     }
 
