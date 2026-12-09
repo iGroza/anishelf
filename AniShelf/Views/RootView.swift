@@ -475,9 +475,10 @@ struct PosterView: View {
 
 struct AnimeCard: View {
     let anime: Anime
+    var scheduleBadge: String? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             PosterView(url: anime.posterURL)
                 .aspectRatio(0.69, contentMode: .fit)
                 .overlay(alignment: .bottom) {
@@ -520,7 +521,17 @@ struct AnimeCard: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
                 .lineLimit(2)
-                .frame(height: 40, alignment: .topLeading)
+                .frame(height: 38, alignment: .topLeading)
+
+            if let scheduleBadge, !scheduleBadge.isEmpty {
+                Label(scheduleBadge, systemImage: "calendar.badge.clock")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(ShelfStyle.accent)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .shelfGlass(.clear, in: Capsule())
+            }
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)

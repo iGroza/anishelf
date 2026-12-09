@@ -524,6 +524,7 @@ enum URLPolicy {
         "api.aniliberty.top",
         "api.aniskip.com",
         "api.ani.zip",
+        "graphql.anilist.co",
         "kodik-add.com",
         "kodik-api.com",
         "kodikplayer.com",

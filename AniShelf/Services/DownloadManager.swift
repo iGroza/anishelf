@@ -513,8 +513,13 @@ final class DownloadManager: NSObject, ObservableObject {
         }
     }
 
-    // Strict canonical path containment: only system-managed HLS asset locations
-    // under the user's Library directory are ever accepted or deleted.
+    // Strict canonical sandbox-container containment: accepts any file URL strictly inside
+    // the app's sandbox container (Library/, Documents/, tmp/, etc.) handed back by
+    // AVAssetDownloadURLSession while rejecting traversal or paths outside the sandbox.
+    nonisolated private static var sandboxRootPath: String {
+        canonicalPath(for: URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true))
+    }
+
     nonisolated private static var libraryRootPath: String {
         FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .resolvingSymlinksInPath()
@@ -551,52 +556,50 @@ final class DownloadManager: NSObject, ObservableObject {
 
     nonisolated static func relativeAssetPath(
         for url: URL,
-        libraryRoot: String? = nil,
-        bundleIdentifier: String? = Bundle.main.bundleIdentifier
+        sandboxRoot: String? = nil
     ) -> String? {
         guard url.isFileURL else { return nil }
-        let rootURL = URL(fileURLWithPath: libraryRoot ?? libraryRootPath, isDirectory: true)
+        guard !url.pathComponents.contains("..") else { return nil }
+        let rootURL = URL(fileURLWithPath: sandboxRoot ?? sandboxRootPath, isDirectory: true)
         let normalizedRoot = canonicalPath(for: rootURL)
         let path = canonicalPath(for: url)
         guard path.hasPrefix(normalizedRoot + "/") else { return nil }
         let relative = String(path.dropFirst(normalizedRoot.count + 1))
-        let components = relative.split(separator: "/")
-        guard components.count >= 2 else { return nil }
-
-        // 1. iOS/macOS system-managed HLS assets: Library/com.apple.UserManagedAssets*/...
-        let managed = components[0].hasPrefix("com.apple.UserManagedAssets")
-
-        // 2. nsurlsessiond background downloads under Library/Caches/com.apple.nsurlsessiond/Downloads/<bundleID-or-session>/...
-        var allowedDownloadRoots: Set<String> = [
-            "dev.igroza.AniShelf",
-            "personal.anishelf.app",
-            "personal.anishelf.downloads.manual",
-            "personal.anishelf.downloads.automatic",
-            "app.anishelf.downloads.manual",
-            "app.anishelf.downloads.automatic"
-        ]
-        if let bundleIdentifier, !bundleIdentifier.isEmpty {
-            allowedDownloadRoots.insert(bundleIdentifier)
-            allowedDownloadRoots.insert("\(bundleIdentifier).downloads.manual")
-            allowedDownloadRoots.insert("\(bundleIdentifier).downloads.automatic")
-        }
-
-        let sessionCache = components.count >= 5
-            && components[0] == "Caches"
-            && components[1] == "com.apple.nsurlsessiond"
-            && components[2] == "Downloads"
-            && allowedDownloadRoots.contains(String(components[3]))
-
-        guard managed || sessionCache else { return nil }
+        guard !relative.isEmpty else { return nil }
         return relative
     }
 
-    private func assetURL(relativePath: String) -> URL? {
-        guard !relativePath.hasPrefix("/") else { return nil }
-        let candidate = URL(fileURLWithPath: Self.libraryRootPath, isDirectory: true)
-            .appendingPathComponent(relativePath)
-        guard Self.relativeAssetPath(for: candidate) == relativePath else { return nil }
+    nonisolated static func resolveAssetURL(
+        relativePath: String,
+        sandboxRoot: String? = nil
+    ) -> URL? {
+        guard !relativePath.isEmpty, !relativePath.hasPrefix("/") else { return nil }
+        let rawComponents = relativePath.split(separator: "/")
+        guard !rawComponents.contains("..") else { return nil }
+
+        let rootURL = URL(fileURLWithPath: sandboxRoot ?? sandboxRootPath, isDirectory: true)
+        let directCandidate = rootURL.appendingPathComponent(relativePath)
+
+        // Backwards compatibility for legacy Library-relative paths saved before sandbox-relative storage
+        // (e.g. "com.apple.UserManagedAssets.../ep.movpkg" or "Caches/com.apple.nsurlsessiond/...").
+        let isLegacyLibraryRelative =
+            relativePath.hasPrefix("com.apple.UserManagedAssets")
+            || relativePath.hasPrefix("Caches/")
+
+        let candidate: URL
+        if isLegacyLibraryRelative {
+            candidate = rootURL.appendingPathComponent("Library", isDirectory: true)
+                .appendingPathComponent(relativePath)
+        } else {
+            candidate = directCandidate
+        }
+
+        guard relativeAssetPath(for: candidate, sandboxRoot: sandboxRoot) != nil else { return nil }
         return candidate.resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    private func assetURL(relativePath: String) -> URL? {
+        Self.resolveAssetURL(relativePath: relativePath)
     }
 
     private func excludeFromBackup(_ url: URL) {
@@ -624,7 +627,8 @@ final class DownloadManager: NSObject, ObservableObject {
             return
         }
         guard let relative = Self.relativeAssetPath(for: location) else {
-            fail(index: index, message: "Система вернула неподдерживаемый путь видео.")
+            let tail = location.pathComponents.suffix(2).joined(separator: "/")
+            fail(index: index, message: "Система вернула неподдерживаемый путь видео (\(tail)).")
             task.cancel()
             return
         }

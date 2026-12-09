@@ -179,21 +179,21 @@ final class AniShelfTests: XCTestCase {
     }
 
     func testDownloadPathContainmentRejectsTraversalAndForeignPaths() {
-        let fakeLibrary = "/tmp/AniShelfTestContainer/Library"
-        let validManaged = URL(fileURLWithPath: "\(fakeLibrary)/com.apple.UserManagedAssets.ABC/video.movpkg")
-        let validCache = URL(fileURLWithPath: "\(fakeLibrary)/Caches/com.apple.nsurlsessiond/Downloads/personal.anishelf.downloads.manual/asset.movpkg")
-        let traversal = URL(fileURLWithPath: "\(fakeLibrary)/com.apple.UserManagedAssets.ABC/../../Documents/secret.txt")
+        let fakeSandbox = "/tmp/AniShelfTestContainer"
+        let validManaged = URL(fileURLWithPath: "\(fakeSandbox)/Library/com.apple.UserManagedAssets.ABC/video.movpkg")
+        let validCache = URL(fileURLWithPath: "\(fakeSandbox)/Library/Caches/com.apple.nsurlsessiond/Downloads/personal.anishelf.downloads.manual/asset.movpkg")
+        let traversal = URL(fileURLWithPath: "\(fakeSandbox)/Library/com.apple.UserManagedAssets.ABC/../../../OtherApp/secret.txt")
         let outside = URL(fileURLWithPath: "/etc/passwd")
-        let arbitraryLibrary = URL(fileURLWithPath: "\(fakeLibrary)/Preferences/com.apple.plist")
+        let nonFile = URL(string: "https://example.com/video.movpkg")!
 
         XCTAssertEqual(
-            DownloadManager.relativeAssetPath(for: validManaged, libraryRoot: fakeLibrary),
-            "com.apple.UserManagedAssets.ABC/video.movpkg"
+            DownloadManager.relativeAssetPath(for: validManaged, sandboxRoot: fakeSandbox),
+            "Library/com.apple.UserManagedAssets.ABC/video.movpkg"
         )
-        XCTAssertNotNil(DownloadManager.relativeAssetPath(for: validCache, libraryRoot: fakeLibrary))
-        XCTAssertNil(DownloadManager.relativeAssetPath(for: traversal, libraryRoot: fakeLibrary))
-        XCTAssertNil(DownloadManager.relativeAssetPath(for: outside, libraryRoot: fakeLibrary))
-        XCTAssertNil(DownloadManager.relativeAssetPath(for: arbitraryLibrary, libraryRoot: fakeLibrary))
+        XCTAssertNotNil(DownloadManager.relativeAssetPath(for: validCache, sandboxRoot: fakeSandbox))
+        XCTAssertNil(DownloadManager.relativeAssetPath(for: traversal, sandboxRoot: fakeSandbox))
+        XCTAssertNil(DownloadManager.relativeAssetPath(for: outside, sandboxRoot: fakeSandbox))
+        XCTAssertNil(DownloadManager.relativeAssetPath(for: nonFile, sandboxRoot: fakeSandbox))
     }
 
     // MARK: - API Fixture Decoding & Defensive Numbers
@@ -463,22 +463,49 @@ final class AniShelfTests: XCTestCase {
     // MARK: - Round 3: Failed-Status Path Fix, Episode Picker Engine, Multi-Dub Model
 
     func testDownloadPathContainmentAcceptsSignedDeviceBundleSubdirectory() {
-        let fakeLibrary = "/tmp/AniShelfTestContainer/Library"
-        let deviceBundlePath = URL(fileURLWithPath: "\(fakeLibrary)/Caches/com.apple.nsurlsessiond/Downloads/com.example.AniShelf/CFNetworkDownload_abc.movpkg")
-        let customBundlePath = URL(fileURLWithPath: "\(fakeLibrary)/Caches/com.apple.nsurlsessiond/Downloads/com.custom.AniShelf/asset.movpkg")
-        let foreignBundlePath = URL(fileURLWithPath: "\(fakeLibrary)/Caches/com.apple.nsurlsessiond/Downloads/com.other.App/asset.movpkg")
+        let fakeSandbox = "/tmp/AniShelfTestContainer"
+        let managedAsset = URL(fileURLWithPath: "\(fakeSandbox)/Library/com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg")
+        let sessionAsset = URL(fileURLWithPath: "\(fakeSandbox)/Library/Caches/com.apple.nsurlsessiond/Downloads/any.bundle.id/CFNetworkDownload_abc.movpkg")
+        let tmpAsset = URL(fileURLWithPath: "\(fakeSandbox)/tmp/stream_296.movpkg")
+        let outsideAsset = URL(fileURLWithPath: "/private/var/mobile/OtherApp/asset.movpkg")
+        let traversalAsset = URL(fileURLWithPath: "\(fakeSandbox)/Library/../../OtherApp/asset.movpkg")
 
-        XCTAssertNotNil(DownloadManager.relativeAssetPath(for: deviceBundlePath, libraryRoot: fakeLibrary, bundleIdentifier: "com.example.AniShelf"))
-        XCTAssertNotNil(DownloadManager.relativeAssetPath(for: customBundlePath, libraryRoot: fakeLibrary, bundleIdentifier: "com.custom.AniShelf"))
-        XCTAssertNil(DownloadManager.relativeAssetPath(for: foreignBundlePath, libraryRoot: fakeLibrary, bundleIdentifier: "dev.igroza.AniShelf"))
+        XCTAssertEqual(
+            DownloadManager.relativeAssetPath(for: managedAsset, sandboxRoot: fakeSandbox),
+            "Library/com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg"
+        )
+        XCTAssertEqual(
+            DownloadManager.relativeAssetPath(for: sessionAsset, sandboxRoot: fakeSandbox),
+            "Library/Caches/com.apple.nsurlsessiond/Downloads/any.bundle.id/CFNetworkDownload_abc.movpkg"
+        )
+        XCTAssertEqual(
+            DownloadManager.relativeAssetPath(for: tmpAsset, sandboxRoot: fakeSandbox),
+            "tmp/stream_296.movpkg"
+        )
+        XCTAssertNil(DownloadManager.relativeAssetPath(for: outsideAsset, sandboxRoot: fakeSandbox))
+        XCTAssertNil(DownloadManager.relativeAssetPath(for: traversalAsset, sandboxRoot: fakeSandbox))
 
         // Real iPhone /var vs /private/var symlink mismatch during willDownloadTo (before .movpkg exists)
-        let privateRoot = "/private/var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555/Library"
+        let privateSandbox = "/private/var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555"
         let varAsset = URL(fileURLWithPath: "/var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555/Library/com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg")
         XCTAssertEqual(
-            DownloadManager.relativeAssetPath(for: varAsset, libraryRoot: privateRoot, bundleIdentifier: "com.example.AniShelf"),
-            "com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg"
+            DownloadManager.relativeAssetPath(for: varAsset, sandboxRoot: privateSandbox),
+            "Library/com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg"
         )
+
+        // Backwards compatibility: resolveAssetURL handles both sandbox-relative and legacy Library-relative paths
+        let resolvedNew = DownloadManager.resolveAssetURL(
+            relativePath: "Library/com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg",
+            sandboxRoot: privateSandbox
+        )
+        XCTAssertEqual(resolvedNew?.path, "\(privateSandbox)/Library/com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg")
+
+        let resolvedLegacy = DownloadManager.resolveAssetURL(
+            relativePath: "com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg",
+            sandboxRoot: privateSandbox
+        )
+        XCTAssertEqual(resolvedLegacy?.path, "\(privateSandbox)/Library/com.apple.UserManagedAssets.Lz2Nk0/Bleach_ep1.movpkg")
+        XCTAssertNil(DownloadManager.resolveAssetURL(relativePath: "../escape.movpkg", sandboxRoot: privateSandbox))
     }
 
     func testEpisodePickerRangesForLongAndMediumSeries() {
@@ -1230,6 +1257,69 @@ final class AniShelfTests: XCTestCase {
         let autoConfig = DownloadManager.sessionConfiguration(automatic: true, bundleIdentifier: "com.example.AniShelf")
         XCTAssertFalse(manualConfig.isDiscretionary)
         XCTAssertFalse(autoConfig.isDiscretionary, "Automatic look-ahead downloads must be non-discretionary so iOS starts them immediately")
+    }
+
+    // MARK: - BRAIN-NOTE-21: AniList Next Airing Parsing, Countdown & PublishDay Fallback
+
+    func testAiringScheduleParsingCountdownAndPublishDayFallback() {
+        let json = """
+        {
+          "data": {
+            "Page": {
+              "media": [
+                {
+                  "idMal": 21,
+                  "nextAiringEpisode": { "episode": 1181, "airingAt": 1800000000, "timeUntilAiring": 172800 }
+                },
+                {
+                  "idMal": 999,
+                  "nextAiringEpisode": null
+                }
+              ]
+            }
+          }
+        }
+        """
+        let parsed = AiringScheduleService.parseBatchResponse(data: Data(json.utf8))
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed[21]?.episode, 1181)
+        XCTAssertEqual(parsed[21]?.airingAt, 1_800_000_000)
+        XCTAssertNotNil(URLPolicy.remote("https://graphql.anilist.co", kind: .api))
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        // 2026-12-09 10:00:00 UTC is Wednesday (weekdayIndex = 3)
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 10, minute: 0))!
+        let sundayAiring = cal.date(from: DateComponents(year: 2026, month: 12, day: 13, hour: 12, minute: 30))!
+
+        var onePiece = makeAnime(id: 10290, episodes: [makeEpisode(id: "op-1", ordinal: 1)])
+        onePiece.isOngoing = true
+        onePiece.publishDay = PublishDay(value: 7, description: "Воскресенье")
+
+        let entryFromAniList = ReleaseCountdownFormatter.entry(
+            for: onePiece,
+            airing: NextAiringInfo(episode: 1181, airingAt: sundayAiring.timeIntervalSince1970),
+            now: now,
+            calendar: cal
+        )
+        XCTAssertEqual(entryFromAniList?.weekdayIndex, 7)
+        XCTAssertEqual(entryFromAniList?.group, .weekday(7))
+        XCTAssertEqual(entryFromAniList?.timeLabel, "12:30")
+        XCTAssertTrue(entryFromAniList?.badgeText.contains("С.1181") == true)
+        XCTAssertTrue(entryFromAniList?.badgeText.contains("Вс") == true)
+        XCTAssertTrue(entryFromAniList?.badgeText.contains("через 4 дн.") == true)
+
+        // Fallback to AniLiberty publishDay when AniList has no airing info
+        let entryFromFallback = ReleaseCountdownFormatter.entry(
+            for: onePiece,
+            airing: nil,
+            now: now,
+            calendar: cal
+        )
+        XCTAssertEqual(entryFromFallback?.weekdayIndex, 7)
+        XCTAssertEqual(entryFromFallback?.group, .weekday(7))
+        XCTAssertEqual(entryFromFallback?.badgeText, "Вс · через 4 дн.")
+        XCTAssertNil(entryFromFallback?.timeLabel)
     }
 
     private func loadFixture(_ name: String) throws -> Data {
