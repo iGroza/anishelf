@@ -22,7 +22,7 @@
 	<true/>
 	<key>NSUbiquitousContainers</key>
 	<dict>
-		<key>iCloud.personal.anishelf.app</key>
+		<key>iCloud.dev.igroza.AniShelf</key>
 		<dict>
 			<key>NSUbiquitousContainerIsDocumentScopePublic</key>
 			<false/>

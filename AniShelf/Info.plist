@@ -46,11 +46,11 @@
 	</array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>personal.anishelf.refresh</string>
+		<string>dev.igroza.AniShelf.refresh</string>
 	</array>
 	<key>NSUbiquitousContainers</key>
 	<dict>
-		<key>iCloud.personal.anishelf.app</key>
+		<key>iCloud.dev.igroza.AniShelf</key>
 		<dict>
 			<key>NSUbiquitousContainerIsDocumentScopePublic</key>
 			<false/>

@@ -74,7 +74,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
 @MainActor
 enum BackgroundRefresh {
-    static let identifier = "personal.anishelf.refresh"
+    static let identifier = "dev.igroza.AniShelf.refresh"
 
     static func register() {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
