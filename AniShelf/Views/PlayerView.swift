@@ -48,7 +48,7 @@ final class PlaybackController: NSObject, ObservableObject {
 
     @Published var autoPlayCountdown: Int?
     @Published var seekFeedback: String?
-    @Published var skippedOpeningUndoTarget: Double?
+    @Published var skipPillPhase: SkipPillPhase = .hidden
     @Published var longPressScrub: LongPressScrubState?
     @Published var multiTapBubble: MultiTapBubbleState?
     @Published var resolvedTimings = ResolvedSkipTimings(
@@ -75,7 +75,6 @@ final class PlaybackController: NSObject, ObservableObject {
     private var generation = UUID()
     private var countdownTask: Task<Void, Never>?
     private var feedbackTask: Task<Void, Never>?
-    private var undoToastTask: Task<Void, Never>?
     private var autoHideControlsTask: Task<Void, Never>?
     private var reverseScrubTask: Task<Void, Never>?
     private var singleTapTask: Task<Void, Never>?
@@ -91,6 +90,8 @@ final class PlaybackController: NSObject, ObservableObject {
     private var wasPlayingBeforeLongPress = false
     private var wasPlayingBeforeInterruption = false
     private var recoveryGuard = PlaybackRecoveryGuard(maxAttempts: 3)
+    private var skipPillMachine = SkipPillStateMachine(countdownDuration: 3.5)
+    private var lastObserverWallClock: Date?
     private var sourceOpening: SkipInterval?
     private var sourceEnding: SkipInterval?
     private var aniSkipResult: AniSkipResult?
@@ -140,16 +141,6 @@ final class PlaybackController: NSObject, ObservableObject {
         guard let trigger = PlaybackIntervalEngine.endingTriggerTime(for: episode, duration: duration),
               time >= trigger else { return nil }
         return trigger
-    }
-
-    var activeSkipTarget: (label: String, target: Double?, isEnding: Bool)? {
-        if let end = openingEnd {
-            return ("Пропустить опенинг", end, false)
-        }
-        if endingTrigger != nil && next != nil {
-            return ("Следующая серия", nil, true)
-        }
-        return nil
     }
 
     // MARK: - Picture in Picture
@@ -270,6 +261,8 @@ final class PlaybackController: NSObject, ObservableObject {
         }
         autoSkippedOpeningEpisodeID = nil
         autoTriggeredEndingEpisodeID = nil
+        skipPillMachine.reset()
+        skipPillPhase = .hidden
         refreshResolvedTimings()
         showFeedback("Тайминги сохранены")
     }
@@ -283,6 +276,8 @@ final class PlaybackController: NSObject, ObservableObject {
         }
         autoSkippedOpeningEpisodeID = nil
         autoTriggeredEndingEpisodeID = nil
+        skipPillMachine.reset()
+        skipPillPhase = .hidden
         refreshResolvedTimings()
         showFeedback("Тайминги сброшены")
     }
@@ -355,10 +350,11 @@ final class PlaybackController: NSObject, ObservableObject {
         cancelAutoPlayCountdown()
         stopLongPressScrub()
         detachObservers()
-        undoToastTask?.cancel()
         stallWatchdogTask?.cancel()
         recoveryTask?.cancel()
-        skippedOpeningUndoTarget = nil
+        skipPillMachine.reset()
+        skipPillPhase = .hidden
+        lastObserverWallClock = nil
         isItemReady = false
         isSeeking = false
         isStalled = false
@@ -470,11 +466,15 @@ final class PlaybackController: NSObject, ObservableObject {
         }
 
         timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.5, preferredTimescale: 2),
+            forInterval: CMTime(seconds: 0.1, preferredTimescale: 10),
             queue: .main
         ) { [weak self] currentTime in
             Task { @MainActor in
                 guard let self, token == self.generation else { return }
+                let now = Date()
+                let tickDelta = self.lastObserverWallClock.map { min(max(now.timeIntervalSince($0), 0), 0.5) } ?? 0.1
+                self.lastObserverWallClock = now
+
                 if let itemDuration = self.player.currentItem?.duration.seconds,
                    itemDuration.isFinite, itemDuration > 0 {
                     self.duration = itemDuration
@@ -487,7 +487,7 @@ final class PlaybackController: NSObject, ObservableObject {
                         self.scrubPreviewTime = clamped
                     }
                     if self.longPressScrub == nil && !self.isScrubbingTimeline {
-                        self.evaluateIntervals(currentTime: clamped, token: token)
+                        self.evaluateIntervals(currentTime: clamped, tickDelta: tickDelta, token: token)
                     }
                     if !self.isSeeking && self.isItemReady {
                         self.previousObservedTime = clamped
@@ -584,61 +584,78 @@ final class PlaybackController: NSObject, ObservableObject {
         scheduleControlsAutoHide()
     }
 
-    private func evaluateIntervals(currentTime: Double, token: UUID) {
+    private func evaluateIntervals(currentTime: Double, tickDelta: Double, token: UUID) {
         let prefs = LibraryStore.shared.preferences
-        let action = PlaybackIntervalEngine.evaluate(
+        let triggeredKind = skipPillMachine.update(
             time: currentTime,
             previousTime: previousObservedTime,
             duration: duration,
             episode: episode,
             isItemReady: isItemReady,
             isSeeking: isSeeking,
+            isPlaying: isPlaying,
             autoSkipIntro: prefs.autoSkipIntro,
             autoSkipOutro: prefs.autoSkipOutro,
-            alreadySkippedOpening: autoSkippedOpeningEpisodeID == episode.id,
-            alreadyTriggeredEnding: autoTriggeredEndingEpisodeID == episode.id
+            tickDelta: tickDelta
         )
 
-        switch action {
-        case .none:
-            break
-        case .skipOpening(let opStart, let target):
+        if skipPillPhase != skipPillMachine.phase {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                skipPillPhase = skipPillMachine.phase
+            }
+        }
+
+        if let triggeredKind {
+            executeSkip(kind: triggeredKind, token: token)
+        }
+    }
+
+    func cancelAutoSkipCountdown() {
+        ShelfHaptics.impact(.light)
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            skipPillMachine.cancelAutoSkip()
+            skipPillPhase = skipPillMachine.phase
+        }
+    }
+
+    func performSkipPillAction() {
+        guard let kind = skipPillPhase.kind else { return }
+        ShelfHaptics.impact(.medium)
+        executeSkip(kind: kind, token: generation)
+    }
+
+    private func executeSkip(kind: SkipKind, token: UUID) {
+        let target: Double?
+        switch kind {
+        case .opening:
+            target = skipPillPhase.target ?? PlaybackIntervalEngine.openingRange(for: episode, duration: duration)?.upperBound
+        case .ending:
+            target = skipPillPhase.target ?? episode.ending?.stop
+        }
+
+        skipPillMachine.markSkipped(kind)
+        withAnimation(.easeOut(duration: 0.18)) {
+            skipPillPhase = .hidden
+        }
+
+        switch kind {
+        case .opening:
+            guard let target else { return }
             let currentEpisodeID = episode.id
             seek(target) { [weak self] finished in
                 guard let self, finished, token == self.generation, self.episode.id == currentEpisodeID else { return }
                 self.autoSkippedOpeningEpisodeID = currentEpisodeID
-                self.showOpeningUndoToast(returnTo: opStart)
             }
-        case .finishAndAdvance:
+        case .ending:
             autoTriggeredEndingEpisodeID = episode.id
-            handleEpisodeFinished()
-        }
-    }
-
-    func showOpeningUndoToast(returnTo start: Double) {
-        undoToastTask?.cancel()
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-            skippedOpeningUndoTarget = start
-        }
-        undoToastTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(4.5))
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                self?.skippedOpeningUndoTarget = nil
+            if next != nil && LibraryStore.shared.preferences.autoPlayNext {
+                handleEpisodeFinished()
+            } else if let target, target < duration - 2 {
+                seek(target)
+            } else {
+                handleEpisodeFinished()
             }
         }
-    }
-
-    func undoOpeningSkip() {
-        guard let target = skippedOpeningUndoTarget else { return }
-        undoToastTask?.cancel()
-        withAnimation(.easeOut(duration: 0.2)) {
-            skippedOpeningUndoTarget = nil
-        }
-        // Keep autoSkippedOpeningEpisodeID set so this episode will not re-skip.
-        autoSkippedOpeningEpisodeID = episode.id
-        ShelfHaptics.impact(.light)
-        seek(target)
     }
 
     private func handleEpisodeFinished() {
@@ -947,15 +964,7 @@ final class PlaybackController: NSObject, ObservableObject {
     }
 
     func skipActiveInterval() {
-        guard let skip = activeSkipTarget else { return }
-        ShelfHaptics.impact(.medium)
-        if skip.isEnding {
-            save(completed: true)
-            playNext()
-        } else if let target = skip.target {
-            seek(target)
-            showFeedback(skip.label)
-        }
+        performSkipPillAction()
     }
 
     func showFeedback(_ message: String) {
@@ -978,12 +987,14 @@ final class PlaybackController: NSObject, ObservableObject {
         stopLongPressScrub()
         resetMultiTap()
         feedbackTask?.cancel()
-        undoToastTask?.cancel()
         autoHideControlsTask?.cancel()
         stallWatchdogTask?.cancel()
         recoveryTask?.cancel()
         aniSkipTask?.cancel()
         dubsFetchTask?.cancel()
+        skipPillMachine.reset()
+        skipPillPhase = .hidden
+        lastObserverWallClock = nil
         isSeeking = false
         isResolvingStream = false
         isStalled = false
@@ -1407,25 +1418,57 @@ struct PlayerView: View {
                 .transition(.opacity)
             }
 
-            // Skip opening / next episode pill (visible even when controls are hidden).
-            if let skip = playback.activeSkipTarget, playback.autoPlayCountdown == nil {
+            // Native Liquid Glass skip pill with animated left-to-right progress fill & inline cancel (xmark).
+            if let kind = playback.skipPillPhase.kind, playback.autoPlayCountdown == nil {
                 VStack {
                     Spacer()
                     HStack {
                         Spacer()
-                        Button {
-                            playback.skipActiveInterval()
-                        } label: {
-                            Label(skip.label, systemImage: "forward.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 11)
+                        ShelfGlassContainer(spacing: 8) {
+                            HStack(spacing: 8) {
+                                Button {
+                                    playback.performSkipPillAction()
+                                } label: {
+                                    Label(kind.buttonTitle, systemImage: "forward.end.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 11)
+                                        .background {
+                                            GeometryReader { geo in
+                                                let fillWidth = geo.size.width * CGFloat(playback.skipPillPhase.countdownProgress)
+                                                Rectangle()
+                                                    .fill(ShelfStyle.accent.opacity(0.72))
+                                                    .frame(width: max(0, fillWidth), height: geo.size.height)
+                                                    .animation(.linear(duration: 0.1), value: playback.skipPillPhase.countdownProgress)
+                                            }
+                                            .allowsHitTesting(false)
+                                        }
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .shelfGlass(.interactive(nil), in: Capsule())
+
+                                if playback.skipPillPhase.isAutoCountingDown {
+                                    Button {
+                                        playback.cancelAutoSkipCountdown()
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(.white)
+                                            .frame(width: 40, height: 40)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .shelfGlass(.interactive(nil), in: Circle())
+                                    .accessibilityLabel("Отменить автопропуск")
+                                    .transition(.scale(scale: 0.85).combined(with: .opacity))
+                                }
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .shelfGlass(.interactive(ShelfStyle.accent), in: Capsule())
-                        .padding(.trailing, 20)
-                        .padding(.bottom, playback.controlsVisible ? 112 : 28)
+                        .padding(.trailing, 16)
+                        .padding(.bottom, playback.controlsVisible ? 124 : 28)
                     }
                 }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -1459,29 +1502,6 @@ struct PlayerView: View {
                 .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .padding()
                 .transition(.scale(scale: 0.94).combined(with: .opacity))
-            }
-
-            // Opening auto-skip undo toast ("Опенинг пропущен · Отменить").
-            if playback.skippedOpeningUndoTarget != nil {
-                VStack {
-                    HStack(spacing: 12) {
-                        Label("Опенинг пропущен", systemImage: "forward.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                        Button("Отменить") {
-                            playback.undoOpeningSkip()
-                        }
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(ShelfStyle.accent)
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .shelfGlass(.regular, in: Capsule())
-                    .padding(.top, playback.controlsVisible ? 64 : 18)
-                    Spacer()
-                }
-                .transition(.move(edge: .top).combined(with: .opacity))
             }
 
             // Stalled stream HUD with manual reload option.
@@ -1649,7 +1669,7 @@ struct PlayerView: View {
             return .handled
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "sS")) { _ in
-            if playback.activeSkipTarget != nil {
+            if playback.skipPillPhase.kind != nil {
                 playback.skipActiveInterval()
                 return .handled
             }

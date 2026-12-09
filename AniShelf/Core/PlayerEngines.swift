@@ -175,3 +175,161 @@ struct PlaybackRecoveryGuard: Equatable {
         lastResumeTime = 0
     }
 }
+
+// MARK: - Native Liquid Glass Skip Pill State Machine
+
+enum SkipKind: String, Equatable, Hashable {
+    case opening
+    case ending
+
+    var buttonTitle: String {
+        switch self {
+        case .opening: return "Пропустить опенинг"
+        case .ending: return "Пропустить эндинг"
+        }
+    }
+}
+
+enum SkipPillPhase: Equatable {
+    case hidden
+    case autoCountdown(kind: SkipKind, target: Double, progress: Double)
+    case manualOnly(kind: SkipKind, target: Double)
+
+    var kind: SkipKind? {
+        switch self {
+        case .hidden: return nil
+        case .autoCountdown(let kind, _, _), .manualOnly(let kind, _): return kind
+        }
+    }
+
+    var target: Double? {
+        switch self {
+        case .hidden: return nil
+        case .autoCountdown(_, let target, _), .manualOnly(_, let target): return target
+        }
+    }
+
+    var countdownProgress: Double {
+        if case .autoCountdown(_, _, let progress) = self { return progress }
+        return 0
+    }
+
+    var isAutoCountingDown: Bool {
+        if case .autoCountdown = self { return true }
+        return false
+    }
+}
+
+struct SkipPillStateMachine {
+    let countdownDuration: Double
+    private(set) var phase: SkipPillPhase = .hidden
+    private var cancelledKinds: Set<SkipKind> = []
+    private var completedKinds: Set<SkipKind> = []
+    private var countdownElapsed: Double = 0
+
+    init(countdownDuration: Double = 3.5) {
+        self.countdownDuration = max(0.5, countdownDuration)
+    }
+
+    mutating func reset() {
+        phase = .hidden
+        cancelledKinds.removeAll()
+        completedKinds.removeAll()
+        countdownElapsed = 0
+    }
+
+    mutating func cancelAutoSkip() {
+        guard case .autoCountdown(let kind, let target, _) = phase else { return }
+        cancelledKinds.insert(kind)
+        countdownElapsed = 0
+        phase = .manualOnly(kind: kind, target: target)
+    }
+
+    mutating func markSkipped(_ kind: SkipKind) {
+        completedKinds.insert(kind)
+        countdownElapsed = 0
+        phase = .hidden
+    }
+
+    /// Evaluates current playback position and advances any active auto-skip countdown.
+    /// Returns a `SkipKind` to execute immediately when the countdown completes (`progress >= 1.0`).
+    mutating func update(
+        time: Double,
+        previousTime: Double?,
+        duration: Double,
+        episode: Episode,
+        isItemReady: Bool,
+        isSeeking: Bool,
+        isPlaying: Bool,
+        autoSkipIntro: Bool,
+        autoSkipOutro: Bool,
+        tickDelta: Double
+    ) -> SkipKind? {
+        guard isItemReady, !isSeeking,
+              time.isFinite, time >= 0,
+              duration.isFinite, duration > 0 else {
+            return nil
+        }
+
+        // Determine active interval containing `time`.
+        let active: (kind: SkipKind, start: Double, stop: Double)?
+        if let op = PlaybackIntervalEngine.openingRange(for: episode, duration: duration),
+           time >= op.lowerBound, time < op.upperBound {
+            active = (.opening, op.lowerBound, op.upperBound)
+        } else if let edStart = PlaybackIntervalEngine.endingTriggerTime(for: episode, duration: duration) {
+            let edStop = min(episode.ending?.stop ?? duration, duration)
+            if edStop > edStart && time >= edStart && time < edStop {
+                active = (.ending, edStart, edStop)
+            } else {
+                active = nil
+            }
+        } else {
+            active = nil
+        }
+
+        guard let active else {
+            if phase != .hidden {
+                phase = .hidden
+                countdownElapsed = 0
+            }
+            return nil
+        }
+
+        // Continue active countdown for the same interval kind.
+        if case .autoCountdown(let currentKind, _, _) = phase, currentKind == active.kind {
+            if isPlaying && tickDelta.isFinite && tickDelta > 0 {
+                countdownElapsed += tickDelta
+            }
+            let progress = min(1.0, max(0.0, countdownElapsed / countdownDuration))
+            if progress >= 1.0 {
+                completedKinds.insert(active.kind)
+                countdownElapsed = 0
+                phase = .hidden
+                return active.kind
+            }
+            phase = .autoCountdown(kind: active.kind, target: active.stop, progress: progress)
+            return nil
+        }
+
+        let autoEnabled = (active.kind == .opening) ? autoSkipIntro : autoSkipOutro
+        let suppressed = cancelledKinds.contains(active.kind) || completedKinds.contains(active.kind)
+
+        let enteredNaturally: Bool
+        if active.kind == .opening && active.start <= 1.0 {
+            enteredNaturally = time <= 2.0 && (previousTime ?? 0) <= 2.0
+        } else if let prev = previousTime {
+            enteredNaturally = prev < active.start && time >= active.start && (time - prev) <= 3.0
+        } else {
+            enteredNaturally = false
+        }
+
+        if autoEnabled && !suppressed && enteredNaturally {
+            countdownElapsed = 0
+            phase = .autoCountdown(kind: active.kind, target: active.stop, progress: 0)
+        } else {
+            countdownElapsed = 0
+            phase = .manualOnly(kind: active.kind, target: active.stop)
+        }
+        return nil
+    }
+}

@@ -849,6 +849,45 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(parsed.opening?.stop, 132.0)
     }
 
+    func testSkipPillStateMachineCountdownCancelToManualAndAutoSkipOff() {
+        let ep = Episode(
+            id: "skip-pill-ep", name: nil, ordinal: 1,
+            hls480: nil, hls720: "https://cache-rfn.libria.fun/v.m3u8", hls1080: nil,
+            opening: SkipInterval(start: 45, stop: 125), ending: nil, duration: 1500
+        )
+
+        // 1. Entering OP with auto-skip ON -> .autoCountdown; Cancel -> .manualOnly until OP ends -> .hidden
+        var sm = SkipPillStateMachine(countdownDuration: 3.5)
+        XCTAssertNil(sm.update(time: 45.2, previousTime: 44.8, duration: 1500, episode: ep, isItemReady: true, isSeeking: false, isPlaying: true, autoSkipIntro: true, autoSkipOutro: true, tickDelta: 0.1))
+        XCTAssertTrue(sm.phase.isAutoCountingDown)
+        XCTAssertEqual(sm.phase.kind, .opening)
+
+        // Advance 1.75s -> ~50% progress
+        XCTAssertNil(sm.update(time: 47.0, previousTime: 45.2, duration: 1500, episode: ep, isItemReady: true, isSeeking: false, isPlaying: true, autoSkipIntro: true, autoSkipOutro: true, tickDelta: 1.75))
+        XCTAssertEqual(sm.phase.countdownProgress, 0.5, accuracy: 0.01)
+
+        // Tap Cancel (xmark) -> transitions to .manualOnly, clears progress, stays visible throughout [45, 125)
+        sm.cancelAutoSkip()
+        XCTAssertEqual(sm.phase, .manualOnly(kind: .opening, target: 125))
+        XCTAssertNil(sm.update(time: 90.0, previousTime: 89.5, duration: 1500, episode: ep, isItemReady: true, isSeeking: false, isPlaying: true, autoSkipIntro: true, autoSkipOutro: true, tickDelta: 0.5))
+        XCTAssertEqual(sm.phase, .manualOnly(kind: .opening, target: 125))
+
+        // Exiting OP (>= 125) -> .hidden
+        XCTAssertNil(sm.update(time: 125.1, previousTime: 124.8, duration: 1500, episode: ep, isItemReady: true, isSeeking: false, isPlaying: true, autoSkipIntro: true, autoSkipOutro: true, tickDelta: 0.3))
+        XCTAssertEqual(sm.phase, .hidden)
+
+        // 2. Completing countdown -> returns .opening to trigger skip and hides pill
+        var sm2 = SkipPillStateMachine(countdownDuration: 3.5)
+        XCTAssertNil(sm2.update(time: 45.1, previousTime: 44.9, duration: 1500, episode: ep, isItemReady: true, isSeeking: false, isPlaying: true, autoSkipIntro: true, autoSkipOutro: true, tickDelta: 0.1))
+        XCTAssertEqual(sm2.update(time: 48.6, previousTime: 45.1, duration: 1500, episode: ep, isItemReady: true, isSeeking: false, isPlaying: true, autoSkipIntro: true, autoSkipOutro: true, tickDelta: 3.5), .opening)
+        XCTAssertEqual(sm2.phase, .hidden)
+
+        // 3. Entering OP with auto-skip OFF -> .manualOnly until OP ends
+        var sm3 = SkipPillStateMachine(countdownDuration: 3.5)
+        XCTAssertNil(sm3.update(time: 45.1, previousTime: 44.9, duration: 1500, episode: ep, isItemReady: true, isSeeking: false, isPlaying: true, autoSkipIntro: false, autoSkipOutro: false, tickDelta: 0.1))
+        XCTAssertEqual(sm3.phase, .manualOnly(kind: .opening, target: 125))
+    }
+
     private func loadFixture(_ name: String) throws -> Data {
         let bundle = Bundle(for: Self.self)
         let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "Missing fixture \(name).json")
