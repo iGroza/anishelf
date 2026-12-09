@@ -531,6 +531,17 @@ final class AniShelfTests: XCTestCase {
         // Still reject http:// and ../ traversal on relative URLs
         XCTAssertNil(DownloadManager.relativeAssetPath(for: URL(string: "http://evil.com/video.movpkg")!, sandboxRoot: privateSandbox))
         XCTAssertNil(DownloadManager.relativeAssetPath(for: URL(string: "../outside/video.movpkg")!, sandboxRoot: privateSandbox))
+
+        // BRAIN-NOTE-23: Different iOS mount/container prefix between NSHomeDirectory() and AVAssetDownloadURLSession
+        let mountMismatchURL = URL(fileURLWithPath: "/System/Volumes/Data/var/mobile/Containers/Data/Application/OTHER/Library/com.apple.UserManagedAssets.Lz2Nk0/ep296.movpkg")
+        let extractedMount = DownloadManager.relativeAssetPath(for: mountMismatchURL, sandboxRoot: privateSandbox)
+        XCTAssertEqual(extractedMount, "Library/com.apple.UserManagedAssets.Lz2Nk0/ep296.movpkg")
+        if let extractedMount {
+            XCTAssertEqual(
+                DownloadManager.resolveAssetURL(relativePath: extractedMount, sandboxRoot: privateSandbox)?.path,
+                "\(privateSandbox)/Library/com.apple.UserManagedAssets.Lz2Nk0/ep296.movpkg"
+            )
+        }
     }
 
     func testEpisodePickerRangesForLongAndMediumSeries() {

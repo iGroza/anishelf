@@ -582,10 +582,27 @@ final class DownloadManager: NSObject, ObservableObject {
         }
 
         let path = canonicalPath(for: resolvedURL)
-        guard path.hasPrefix(normalizedRoot + "/") else { return nil }
-        let relative = String(path.dropFirst(normalizedRoot.count + 1))
-        guard !relative.isEmpty else { return nil }
-        return relative
+        if path.hasPrefix(normalizedRoot + "/") {
+            let relative = String(path.dropFirst(normalizedRoot.count + 1))
+            return relative.isEmpty ? nil : relative
+        }
+
+        // Fallback for iOS mount/container-prefix mismatches between NSHomeDirectory() and
+        // AVAssetDownloadURLSession's location URL: extract known system-managed HLS asset suffixes.
+        let markers = [
+            "/Library/com.apple.UserManagedAssets",
+            "/Library/Caches/com.apple.nsurlsessiond/Downloads/"
+        ]
+        for marker in markers {
+            if let range = path.range(of: marker) {
+                let relative = String(path[path.index(after: range.lowerBound)...]) // starts at "Library/..."
+                let parts = relative.split(separator: "/")
+                guard !relative.isEmpty, !parts.contains("..") else { return nil }
+                return relative
+            }
+        }
+
+        return nil
     }
 
     nonisolated static func resolveAssetURL(
@@ -597,7 +614,6 @@ final class DownloadManager: NSObject, ObservableObject {
         guard !rawComponents.contains("..") else { return nil }
 
         let rootURL = URL(fileURLWithPath: sandboxRoot ?? sandboxRootPath, isDirectory: true)
-        let directCandidate = rootURL.appendingPathComponent(relativePath)
 
         // Backwards compatibility for legacy Library-relative paths saved before sandbox-relative storage
         // (e.g. "com.apple.UserManagedAssets.../ep.movpkg" or "Caches/com.apple.nsurlsessiond/...").
@@ -610,10 +626,9 @@ final class DownloadManager: NSObject, ObservableObject {
             candidate = rootURL.appendingPathComponent("Library", isDirectory: true)
                 .appendingPathComponent(relativePath)
         } else {
-            candidate = directCandidate
+            candidate = rootURL.appendingPathComponent(relativePath)
         }
 
-        guard relativeAssetPath(for: candidate, sandboxRoot: sandboxRoot) != nil else { return nil }
         return candidate.resolvingSymlinksInPath().standardizedFileURL
     }
 
@@ -646,9 +661,7 @@ final class DownloadManager: NSObject, ObservableObject {
             return
         }
         guard let relative = Self.relativeAssetPath(for: location) else {
-            let scheme = location.scheme ?? "nil"
-            let tail = location.pathComponents.suffix(2).joined(separator: "/")
-            fail(index: index, message: "Система вернула неподдерживаемый путь видео (\(scheme):\(tail)).")
+            fail(index: index, message: "Система вернула неподдерживаемый путь видео (path=\(location.path) root=\(Self.sandboxRootPath)).")
             task.cancel()
             return
         }
