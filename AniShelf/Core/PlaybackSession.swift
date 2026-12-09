@@ -45,6 +45,9 @@ final class PlaybackSession: ObservableObject {
         newController.onPiPRestoreUI = { [weak self] in
             self?.handlePiPRestoreUI()
         }
+        newController.onPlaybackEndedClose = { [weak self] in
+            self?.close()
+        }
 
         controllerCancellable = newController.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()

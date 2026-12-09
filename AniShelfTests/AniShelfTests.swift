@@ -739,30 +739,83 @@ final class AniShelfTests: XCTestCase {
         XCTAssertEqual(aniSkip.ending?.stop, 1410.0)
 
         let srcOp = SkipInterval(start: 45, stop: 125)
-        let dubOverride = CustomSkipOverride(opening: SkipInterval(start: 20, stop: 110), ending: nil)
+        let sibling = SiblingSkipCandidate(
+            dubTitle: "SiblingDub",
+            duration: 1440,
+            opening: SkipInterval(start: 35, stop: 120),
+            ending: SkipInterval(start: 1300, stop: 1390)
+        )
+        let dubFallback = CustomSkipOverride(opening: SkipInterval(start: 20, stop: 110), ending: SkipInterval(start: 1340, stop: 1430))
         let epOverride = CustomSkipOverride(opening: SkipInterval(start: 15, stop: 105), ending: nil)
 
-        // Priority 1: manual episode override wins over dub, AniSkip, source
-        let r1 = SkipTimingsResolver.resolve(episodeOverride: epOverride, dubOverride: dubOverride, aniSkip: aniSkip, sourceOpening: srcOp, sourceEnding: nil)
+        // Priority 1: manual episode override wins over AniSkip, source, sibling, dub fallback
+        let r1 = SkipTimingsResolver.resolve(
+            episodeOverride: epOverride,
+            dubOverride: dubFallback,
+            aniSkip: aniSkip,
+            sourceOpening: srcOp,
+            sourceEnding: nil,
+            currentDuration: 1440,
+            siblingCandidates: [sibling]
+        )
         XCTAssertEqual(r1.opening?.start, 15)
         XCTAssertEqual(r1.openingSource, .manualEpisode)
         XCTAssertEqual(r1.ending?.start, 1320.0)
         XCTAssertEqual(r1.endingSource, .aniSkip)
 
-        // Priority 2: manual dub override wins over AniSkip and source
-        let r2 = SkipTimingsResolver.resolve(episodeOverride: nil, dubOverride: dubOverride, aniSkip: aniSkip, sourceOpening: srcOp, sourceEnding: nil)
-        XCTAssertEqual(r2.opening?.start, 20)
-        XCTAssertEqual(r2.openingSource, .manualDub)
+        // Priority 2: AniSkip wins over source, sibling, and manual dub fallback template
+        let r2 = SkipTimingsResolver.resolve(
+            episodeOverride: nil,
+            dubOverride: dubFallback,
+            aniSkip: aniSkip,
+            sourceOpening: srcOp,
+            sourceEnding: nil,
+            currentDuration: 1440,
+            siblingCandidates: [sibling]
+        )
+        XCTAssertEqual(r2.opening?.start, 10.958)
+        XCTAssertEqual(r2.openingSource, .aniSkip)
 
-        // Priority 3: AniSkip wins over source
-        let r3 = SkipTimingsResolver.resolve(episodeOverride: nil, dubOverride: nil, aniSkip: aniSkip, sourceOpening: srcOp, sourceEnding: nil)
-        XCTAssertEqual(r3.opening?.start, 10.958)
-        XCTAssertEqual(r3.openingSource, .aniSkip)
+        // Priority 3: source wins over sibling and manual dub fallback template
+        let r3 = SkipTimingsResolver.resolve(
+            episodeOverride: nil,
+            dubOverride: dubFallback,
+            aniSkip: nil,
+            sourceOpening: srcOp,
+            sourceEnding: nil,
+            currentDuration: 1440,
+            siblingCandidates: [sibling]
+        )
+        XCTAssertEqual(r3.opening?.start, 45)
+        XCTAssertEqual(r3.openingSource, .source)
 
-        // Priority 4: source fallback when AniSkip is nil
-        let r4 = SkipTimingsResolver.resolve(episodeOverride: nil, dubOverride: nil, aniSkip: nil, sourceOpening: srcOp, sourceEnding: nil)
-        XCTAssertEqual(r4.opening?.start, 45)
-        XCTAssertEqual(r4.openingSource, .source)
+        // Priority 4: closest-duration sibling dub wins over manual dub fallback template
+        let r4 = SkipTimingsResolver.resolve(
+            episodeOverride: nil,
+            dubOverride: dubFallback,
+            aniSkip: nil,
+            sourceOpening: nil,
+            sourceEnding: nil,
+            currentDuration: 1440,
+            siblingCandidates: [sibling]
+        )
+        XCTAssertEqual(r4.opening?.start, 35)
+        XCTAssertEqual(r4.openingSource, .borrowedDub("SiblingDub"))
+
+        // Priority 5: manual dub fallback template fills gaps when no episode/AniSkip/source/sibling timings exist
+        let r5 = SkipTimingsResolver.resolve(
+            episodeOverride: nil,
+            dubOverride: dubFallback,
+            aniSkip: nil,
+            sourceOpening: nil,
+            sourceEnding: nil,
+            currentDuration: 1440,
+            siblingCandidates: []
+        )
+        XCTAssertEqual(r5.opening?.start, 20)
+        XCTAssertEqual(r5.openingSource, .manualDub)
+        XCTAssertEqual(r5.ending?.start, 1340)
+        XCTAssertEqual(r5.endingSource, .manualDub)
 
         // API allowlist includes api.aniskip.com
         XCTAssertNotNil(URLPolicy.remote("https://api.aniskip.com/v2/skip-times/21/1070?types=op&types=ed&episodeLength=0", kind: .api))
@@ -1008,6 +1061,118 @@ final class AniShelfTests: XCTestCase {
         session.close()
         XCTAssertEqual(session.presentation, .hidden)
         XCTAssertNil(session.controller)
+    }
+
+    // MARK: - BRAIN-NOTE-16: Ending Skip Transitions Immediately Without Confirmation Popup
+
+    @MainActor
+    func testEndingSkipAdvancesDirectlyWithoutConfirmationPopup() {
+        let ep1 = makeEpisode(id: "skip-ed-1", ordinal: 1, duration: 1440)
+        let ep2 = makeEpisode(id: "skip-ed-2", ordinal: 2, duration: 1440)
+        let anime = makeAnime(id: 5060, episodes: [ep1, ep2])
+
+        // Case 1: Post-credits exist (target < duration - 2) -> seeks directly, stays on ep1, no countdown popup
+        let postCreditsController = PlaybackController(selection: PlaybackSelection(anime: anime, episode: ep1))
+        postCreditsController.duration = 1440
+        postCreditsController.skipPillPhase = .manualOnly(kind: .ending, target: 1380)
+        postCreditsController.performSkipPillAction()
+        XCTAssertEqual(postCreditsController.episode.id, ep1.id)
+        XCTAssertEqual(postCreditsController.time, 1380, accuracy: 0.01)
+        XCTAssertNil(postCreditsController.autoPlayCountdown)
+        postCreditsController.stop(force: true)
+
+        // Case 2: No post-credits & next episode exists -> immediately advances to ep2 with zero confirmation popup
+        let advanceController = PlaybackController(selection: PlaybackSelection(anime: anime, episode: ep1))
+        advanceController.duration = 1440
+        advanceController.skipPillPhase = .manualOnly(kind: .ending, target: 1440)
+        advanceController.performSkipPillAction()
+        XCTAssertEqual(advanceController.episode.id, ep2.id, "Skipping ending should immediately play next episode")
+        XCTAssertNil(advanceController.autoPlayCountdown, "Ending skip must never trigger autoPlayCountdown popup")
+        advanceController.stop(force: true)
+
+        // Case 3: Last episode (next == nil) -> invokes onPlaybackEndedClose cleanly without countdown popup
+        var didClose = false
+        let lastEpController = PlaybackController(selection: PlaybackSelection(anime: anime, episode: ep2))
+        lastEpController.duration = 1440
+        lastEpController.onPlaybackEndedClose = { didClose = true }
+        lastEpController.skipPillPhase = .autoCountdown(kind: .ending, target: 1440, progress: 1.0)
+        lastEpController.performSkipPillAction()
+        XCTAssertTrue(didClose, "Skipping ending on the last episode should close cleanly")
+        XCTAssertNil(lastEpController.autoPlayCountdown)
+        lastEpController.stop(force: true)
+    }
+
+    // MARK: - BRAIN-NOTE-18: Scrubber Pending Seek Hold & Kodik Download Enqueue
+
+    @MainActor
+    func testScrubberHoldsPendingSeekTargetAndIgnoresStalePeriodicTicks() {
+        let ep1 = makeEpisode(id: "scrub-ep-1", ordinal: 1, duration: 1440)
+        let anime = makeAnime(id: 5070, episodes: [ep1])
+        let controller = PlaybackController(selection: PlaybackSelection(anime: anime, episode: ep1))
+        controller.duration = 1440
+        controller.time = 120
+        controller.scrubPreviewTime = 120
+
+        // Begin scrubbing to 600s
+        controller.isScrubbingTimeline = true
+        controller.scrubPreviewTime = 600
+        XCTAssertEqual(controller.displayTime, 600, accuracy: 0.01)
+
+        // Release scrubber -> seek(600) sets pendingSeekTarget before isScrubbingTimeline becomes false
+        controller.seek(600)
+        controller.isScrubbingTimeline = false
+        XCTAssertEqual(controller.pendingSeekTarget, 600)
+        XCTAssertEqual(controller.displayTime, 600, accuracy: 0.01)
+
+        // Stale periodic time observer fires with old 120.2s position while seek is in flight
+        controller.applyObservedTime(120.2)
+        XCTAssertEqual(controller.displayTime, 600, accuracy: 0.01, "Scrubber must not snap back to stale 120s position while seeking")
+        XCTAssertEqual(controller.time, 600, accuracy: 0.01)
+
+        controller.stop(force: true)
+    }
+
+    @MainActor
+    func testDownloadManagerEnqueuesKodikEpisodeAndDownloadPlannerIncludesKodik() {
+        let kodikRef = KodikEpisodeRef(
+            mediaID: "123456",
+            mediaHash: "abcdef",
+            mediaType: "seria",
+            episodeNumber: 295,
+            translationID: "739"
+        )
+        let kodikEp = Episode(
+            id: "kodik-enqueue-test-295-\(UUID().uuidString)",
+            name: "Мираж",
+            ordinal: 295,
+            hls480: nil,
+            hls720: nil,
+            hls1080: nil,
+            opening: nil,
+            ending: nil,
+            duration: 1440,
+            kodik: kodikRef
+        )
+        XCTAssertNil(kodikEp.streamURL(quality: .p720))
+        XCTAssertTrue(kodikEp.isStreamable)
+
+        let anime = makeAnime(id: 5071, episodes: [kodikEp])
+
+        // DownloadPlanner includes streamable Kodik episodes
+        let planned = DownloadPlanner.window(anime: anime, progress: [:], limit: 3)
+        XCTAssertEqual(planned.map(\.id), [kodikEp.id])
+
+        // DownloadManager.enqueue accepts Kodik episodes instead of silently dropping them
+        let manager = DownloadManager.shared
+        manager.enqueue(anime: anime, episode: kodikEp, automatic: false)
+        let record = manager.records.first(where: { $0.id == kodikEp.id })
+        XCTAssertNotNil(record, "Kodik episode must be accepted into DownloadManager queue")
+        XCTAssertEqual(record?.episode.kodik, kodikRef)
+
+        // Clean up test record
+        if let record {
+            manager.remove(record)
+        }
     }
 
     private func loadFixture(_ name: String) throws -> Data {

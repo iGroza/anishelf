@@ -85,9 +85,6 @@ enum SkipTimingsResolver {
         if let manual = episodeOverride?.opening?.validRange {
             opening = SkipInterval(start: manual.start, stop: manual.stop)
             openingSource = .manualEpisode
-        } else if let manualDub = dubOverride?.opening?.validRange {
-            opening = SkipInterval(start: manualDub.start, stop: manualDub.stop)
-            openingSource = .manualDub
         } else if let asOp = aniSkip?.opening?.validRange {
             opening = SkipInterval(start: asOp.start, stop: asOp.stop)
             openingSource = .aniSkip
@@ -97,6 +94,9 @@ enum SkipTimingsResolver {
         } else if let borrowed = bestSiblingOpening(from: siblingCandidates, currentDuration: hasKnownDuration ? currentDuration : nil) {
             opening = borrowed.interval
             openingSource = .borrowedDub(borrowed.dubTitle)
+        } else if let manualDub = dubOverride?.opening?.validRange {
+            opening = SkipInterval(start: manualDub.start, stop: manualDub.stop)
+            openingSource = .manualDub
         } else {
             opening = nil
             openingSource = .none
@@ -107,9 +107,6 @@ enum SkipTimingsResolver {
         if let manual = episodeOverride?.ending?.validRange {
             ending = SkipInterval(start: manual.start, stop: manual.stop)
             endingSource = .manualEpisode
-        } else if let manualDub = dubOverride?.ending?.validRange {
-            ending = SkipInterval(start: manualDub.start, stop: manualDub.stop)
-            endingSource = .manualDub
         } else if let asEd = aniSkip?.ending?.validRange {
             ending = SkipInterval(start: asEd.start, stop: asEd.stop)
             endingSource = .aniSkip
@@ -119,6 +116,9 @@ enum SkipTimingsResolver {
         } else if let borrowed = bestSiblingEnding(from: siblingCandidates, currentDuration: hasKnownDuration ? currentDuration : nil) {
             ending = borrowed.interval
             endingSource = .borrowedDub(borrowed.dubTitle)
+        } else if let manualDub = dubOverride?.ending?.validRange {
+            ending = SkipInterval(start: manualDub.start, stop: manualDub.stop)
+            endingSource = .manualDub
         } else {
             ending = nil
             endingSource = .none
@@ -726,7 +726,7 @@ enum DownloadPlanner {
         return Array(
             episodes.filter { episode in
                 let isAfterLast = lastCompletedOrdinal == nil || episode.ordinal > lastCompletedOrdinal!
-                return isAfterLast && episode.streamURL(quality: .p720) != nil
+                return isAfterLast && episode.isStreamable
             }
             .prefix(clampedLimit)
         )

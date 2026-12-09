@@ -480,15 +480,22 @@ struct EpisodePickerRow: View {
                             // Only show positive/active download states inline with episode metadata;
                             // failed background downloads never make a streamable episode look broken.
                             if let record, record.status != .failed {
-                                Text(activeDownloadLabel(for: record))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 2)
-                                    .shelfGlass(
-                                        record.status == .completed ? .tinted(ShelfStyle.accent) : .clear,
-                                        in: Capsule()
-                                    )
+                                HStack(spacing: 4) {
+                                    if record.status == .queued || record.status == .downloading {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(.white)
+                                    }
+                                    Text(activeDownloadLabel(for: record))
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .shelfGlass(
+                                    record.status == .completed ? .tinted(ShelfStyle.accent) : .clear,
+                                    in: Capsule()
+                                )
                             }
                         }
                     }
@@ -534,7 +541,7 @@ struct EpisodePickerRow: View {
                         ShelfHaptics.impact(.medium)
                         downloads.enqueue(anime: anime, episode: episode)
                     }
-                    .disabled(episode.streamURL(quality: library.preferences.quality) == nil)
+                    .disabled(!episode.isStreamable)
                 }
                 if progress?.completed == true {
                     Button("Снять отметку просмотра", systemImage: "circle") {

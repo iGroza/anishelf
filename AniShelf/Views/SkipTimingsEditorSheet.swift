@@ -1,22 +1,15 @@
 import SwiftUI
 
 struct SkipTimingsEditorSheet: View {
-    enum OverrideScope: String, CaseIterable, Identifiable {
-        case episode = "Для этой серии"
-        case dub = "Для всей озвучки"
-        var id: String { rawValue }
-    }
-
     @ObservedObject var playback: PlaybackController
     let onDismiss: () -> Void
 
-    @State private var scope: OverrideScope = .episode
-    @State private var openingEnabled: Bool = false
+    @State private var openingEnabled: Bool = true
     @State private var openingStart: Double = 0
     @State private var openingStop: Double = 90
-    @State private var endingEnabled: Bool = false
-    @State private var endingStart: Double = 1290
-    @State private var endingStop: Double = 1380
+    @State private var endingEnabled: Bool = true
+    @State private var endingStart: Double = 1350
+    @State private var endingStop: Double = 1440
 
     private var maxDuration: Double {
         max(playback.duration, Double(playback.episode.safeDuration ?? 1440), 120)
@@ -26,13 +19,6 @@ struct SkipTimingsEditorSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    Picker("Область", selection: $scope) {
-                        ForEach(OverrideScope.allCases) { item in
-                            Text(item.rawValue).tag(item)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
                     zoneCard(
                         title: "Опенинг (OP)",
                         sourceLabel: playback.resolvedTimings.openingSource.displayTitle,
@@ -54,7 +40,7 @@ struct SkipTimingsEditorSheet: View {
                     HStack(spacing: 12) {
                         Button(role: .destructive) {
                             ShelfHaptics.impact(.light)
-                            playback.clearManualSkipOverride(forDub: scope == .dub)
+                            playback.clearManualSkipOverride()
                             loadCurrentValues()
                         } label: {
                             Text("Сбросить")
@@ -71,8 +57,7 @@ struct SkipTimingsEditorSheet: View {
                                 ? SkipInterval(start: endingStart, stop: endingStop)
                                 : nil
                             playback.applyManualSkipOverride(
-                                CustomSkipOverride(opening: op, ending: ed),
-                                forDub: scope == .dub
+                                CustomSkipOverride(opening: op, ending: ed)
                             )
                             onDismiss()
                         } label: {
@@ -105,23 +90,21 @@ struct SkipTimingsEditorSheet: View {
 
     private func loadCurrentValues() {
         let resolved = playback.resolvedTimings
+        openingEnabled = true
         if let op = resolved.opening?.validRange {
-            openingEnabled = true
             openingStart = min(op.start, maxDuration)
             openingStop = min(op.stop, maxDuration)
         } else {
-            openingEnabled = false
             openingStart = 0
             openingStop = min(90, maxDuration)
         }
 
+        endingEnabled = true
         if let ed = resolved.ending, let start = ed.start, start.isFinite, start >= 0 {
-            endingEnabled = true
             endingStart = min(start, maxDuration)
             endingStop = min(ed.stop ?? maxDuration, maxDuration)
         } else {
-            endingEnabled = false
-            endingStart = max(0, maxDuration - 105)
+            endingStart = max(0, maxDuration - 90)
             endingStop = maxDuration
         }
     }

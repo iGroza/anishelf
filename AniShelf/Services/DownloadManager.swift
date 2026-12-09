@@ -74,6 +74,8 @@ final class DownloadManager: NSObject, ObservableObject {
     private var manualSession: AVAssetDownloadURLSession!
     private var automaticSession: AVAssetDownloadURLSession!
     private var tasks: [String: AVAssetDownloadTask] = [:]
+    private var resolvingEpisodeIDs: Set<String> = []
+    private var resolveTasks: [String: Task<Void, Never>] = [:]
     private var restored = false
     private var reconciling = false
     private var suppressedEpisodeIDs: Set<String> = []
@@ -103,7 +105,7 @@ final class DownloadManager: NSObject, ObservableObject {
         if !automatic { suppressedEpisodeIDs.remove(episode.id) }
         guard !records.contains(where: { $0.id == episode.id }) else { return }
         let quality = LibraryStore.shared.preferences.quality
-        guard episode.streamURL(quality: quality) != nil else { return }
+        guard episode.isStreamable else { return }
         var metadata = anime
         metadata.episodes = nil
         records.append(
@@ -139,6 +141,11 @@ final class DownloadManager: NSObject, ObservableObject {
             task.cancel()
         }
         tasks.removeAll()
+        for task in resolveTasks.values {
+            task.cancel()
+        }
+        resolveTasks.removeAll()
+        resolvingEpisodeIDs.removeAll()
         for record in records {
             deleteAsset(relativePath: record.localPath)
             deleteAsset(relativePath: record.pendingPath)
@@ -202,6 +209,10 @@ final class DownloadManager: NSObject, ObservableObject {
         let removed = records.filter { episodeIDs.contains($0.id) }
         records.removeAll { episodeIDs.contains($0.id) }
         for current in removed {
+            if let resolveTask = resolveTasks.removeValue(forKey: current.id) {
+                resolveTask.cancel()
+            }
+            resolvingEpisodeIDs.remove(current.id)
             if let attempt = current.attemptID {
                 tasks[attempt]?.cancel()
                 tasks.removeValue(forKey: attempt)
@@ -353,51 +364,88 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func drainQueue() {
         guard restored else { return }
-        while tasks.count < 2 {
-            guard let index = records.firstIndex(where: { $0.status == .queued && !$0.automatic })
-                    ?? records.firstIndex(where: { $0.status == .queued }) else { return }
+        while tasks.count + resolvingEpisodeIDs.count < 2 {
+            guard let index = records.firstIndex(where: { $0.status == .queued && !$0.automatic && !resolvingEpisodeIDs.contains($0.id) })
+                    ?? records.firstIndex(where: { $0.status == .queued && !resolvingEpisodeIDs.contains($0.id) }) else { return }
             let record = records[index]
             let quality = record.quality ?? LibraryStore.shared.preferences.quality
-            guard let url = record.episode.streamURL(quality: quality) else {
+            if let url = record.episode.streamURL(quality: quality) {
+                startAssetDownload(at: index, url: url, quality: quality)
+            } else if let kodikRef = record.episode.kodik {
+                let episodeID = record.id
+                resolvingEpisodeIDs.insert(episodeID)
+                resolveTasks[episodeID] = Task { [weak self] in
+                    defer {
+                        Task { @MainActor [weak self] in
+                            self?.resolvingEpisodeIDs.remove(episodeID)
+                            self?.resolveTasks.removeValue(forKey: episodeID)
+                            self?.drainQueue()
+                        }
+                    }
+                    do {
+                        let resolved = try await KodikService.shared.resolveStream(for: kodikRef, preferredQuality: quality)
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run { [weak self] in
+                            guard let self,
+                                  let currentIndex = self.records.firstIndex(where: { $0.id == episodeID && $0.status == .queued }) else {
+                                return
+                            }
+                            self.startAssetDownload(at: currentIndex, url: resolved.url, quality: quality)
+                        }
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run { [weak self] in
+                            guard let self,
+                                  let currentIndex = self.records.firstIndex(where: { $0.id == episodeID && $0.status == .queued }) else {
+                                return
+                            }
+                            self.fail(index: currentIndex, message: error.localizedDescription)
+                        }
+                    }
+                }
+            } else {
                 fail(index: index, message: "Ссылка выбранного качества недоступна.")
-                continue
             }
-            var assetOptions: [String: Any] = [:]
-            #if os(iOS)
-            assetOptions[AVURLAssetAllowsCellularAccessKey] = LibraryStore.shared.preferences.allowsCellular
-            #endif
-            let asset = AVURLAsset(url: url, options: assetOptions)
-            let session = record.automatic ? automaticSession! : manualSession!
-            let bitrate: Int
-            switch quality {
-            case .p480: bitrate = 1_000_000
-            case .p720: bitrate = 2_500_000
-            case .p1080: bitrate = 5_000_000
-            }
-            guard let task = session.makeAssetDownloadTask(
-                asset: asset,
-                assetTitle: "\(record.anime.title) — \(record.episode.title)",
-                assetArtworkData: nil,
-                options: [AVAssetDownloadTaskMinimumRequiredMediaBitrateKey: bitrate]
-            ) else {
-                fail(index: index, message: "Не удалось создать загрузку этого видео.")
-                continue
-            }
-            let attempt = UUID().uuidString
-            task.taskDescription = attempt
-            records[index].attemptID = attempt
-            records[index].status = .downloading
-            records[index].error = nil
-            tasks[attempt] = task
-            guard persist() else {
-                task.cancel()
-                tasks.removeValue(forKey: attempt)
-                records[index].status = .failed
-                records[index].error = "Не удалось сохранить очередь загрузок."
-                return
-            }
-            task.resume()
         }
+    }
+
+    private func startAssetDownload(at index: Int, url: URL, quality: VideoQuality) {
+        let record = records[index]
+        var assetOptions: [String: Any] = [:]
+        #if os(iOS)
+        assetOptions[AVURLAssetAllowsCellularAccessKey] = LibraryStore.shared.preferences.allowsCellular
+        #endif
+        let asset = AVURLAsset(url: url, options: assetOptions)
+        let session = record.automatic ? automaticSession! : manualSession!
+        let bitrate: Int
+        switch quality {
+        case .p480: bitrate = 1_000_000
+        case .p720: bitrate = 2_500_000
+        case .p1080: bitrate = 5_000_000
+        }
+        guard let task = session.makeAssetDownloadTask(
+            asset: asset,
+            assetTitle: "\(record.anime.title) — \(record.episode.title)",
+            assetArtworkData: nil,
+            options: [AVAssetDownloadTaskMinimumRequiredMediaBitrateKey: bitrate]
+        ) else {
+            fail(index: index, message: "Не удалось создать загрузку этого видео.")
+            return
+        }
+        let attempt = UUID().uuidString
+        task.taskDescription = attempt
+        records[index].attemptID = attempt
+        records[index].status = .downloading
+        records[index].error = nil
+        tasks[attempt] = task
+        guard persist() else {
+            task.cancel()
+            tasks.removeValue(forKey: attempt)
+            records[index].status = .failed
+            records[index].error = "Не удалось сохранить очередь загрузок."
+            return
+        }
+        task.resume()
     }
 
     private func fail(index: Int, message: String) {

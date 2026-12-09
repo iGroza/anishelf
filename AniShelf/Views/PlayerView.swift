@@ -31,6 +31,7 @@ final class PlaybackController: NSObject, ObservableObject {
 
     var onPiPDidStart: (() -> Void)?
     var onPiPRestoreUI: (() -> Void)?
+    var onPlaybackEndedClose: (() -> Void)?
 
     @Published var episode: Episode
     @Published var time: Double = 0
@@ -49,6 +50,13 @@ final class PlaybackController: NSObject, ObservableObject {
     @Published var controlsVisible = true
     @Published var isScrubbingTimeline = false
     @Published var scrubPreviewTime: Double = 0
+    @Published var pendingSeekTarget: Double?
+
+    var displayTime: Double {
+        if isScrubbingTimeline { return scrubPreviewTime }
+        if let pendingSeekTarget { return pendingSeekTarget }
+        return time
+    }
 
     @Published var autoPlayCountdown: Int?
     @Published var seekFeedback: String?
@@ -77,6 +85,7 @@ final class PlaybackController: NSObject, ObservableObject {
     private var rateObservation: NSKeyValueObservation?
     private var lastSaved = Date.distantPast
     private var generation = UUID()
+    private var activeSeekToken: UUID?
     private var countdownTask: Task<Void, Never>?
     private var feedbackTask: Task<Void, Never>?
     private var autoHideControlsTask: Task<Void, Never>?
@@ -289,13 +298,10 @@ final class PlaybackController: NSObject, ObservableObject {
         episode.ending = resolved.ending
     }
 
-    func applyManualSkipOverride(_ override: CustomSkipOverride, forDub: Bool) {
+    func applyManualSkipOverride(_ override: CustomSkipOverride) {
         let currentDubID = LibraryStore.shared.resolvedDub(for: anime).id
-        if forDub {
-            LibraryStore.shared.setDubSkipOverride(override, animeID: anime.id, dubID: currentDubID)
-        } else {
-            LibraryStore.shared.setEpisodeSkipOverride(override, for: episode.id)
-        }
+        LibraryStore.shared.setEpisodeSkipOverride(override, for: episode.id)
+        LibraryStore.shared.setDubSkipOverride(override, animeID: anime.id, dubID: currentDubID)
         autoSkippedOpeningEpisodeID = nil
         autoTriggeredEndingEpisodeID = nil
         skipPillMachine.reset()
@@ -304,13 +310,10 @@ final class PlaybackController: NSObject, ObservableObject {
         showFeedback("Тайминги сохранены")
     }
 
-    func clearManualSkipOverride(forDub: Bool) {
+    func clearManualSkipOverride() {
         let currentDubID = LibraryStore.shared.resolvedDub(for: anime).id
-        if forDub {
-            LibraryStore.shared.setDubSkipOverride(nil, animeID: anime.id, dubID: currentDubID)
-        } else {
-            LibraryStore.shared.setEpisodeSkipOverride(nil, for: episode.id)
-        }
+        LibraryStore.shared.setEpisodeSkipOverride(nil, for: episode.id)
+        LibraryStore.shared.setDubSkipOverride(nil, animeID: anime.id, dubID: currentDubID)
         autoSkippedOpeningEpisodeID = nil
         autoTriggeredEndingEpisodeID = nil
         skipPillMachine.reset()
@@ -519,17 +522,7 @@ final class PlaybackController: NSObject, ObservableObject {
                 }
                 let seconds = currentTime.seconds
                 if seconds.isFinite {
-                    let clamped = max(0, seconds)
-                    self.time = clamped
-                    if !self.isScrubbingTimeline {
-                        self.scrubPreviewTime = clamped
-                    }
-                    if self.longPressScrub == nil && !self.isScrubbingTimeline {
-                        self.evaluateIntervals(currentTime: clamped, tickDelta: tickDelta, token: token)
-                    }
-                    if !self.isSeeking && self.isItemReady {
-                        self.previousObservedTime = clamped
-                    }
+                    self.applyObservedTime(seconds, tickDelta: tickDelta, token: token)
                 }
                 if Date().timeIntervalSince(self.lastSaved) >= 5 {
                     self.save()
@@ -622,6 +615,23 @@ final class PlaybackController: NSObject, ObservableObject {
         scheduleControlsAutoHide()
     }
 
+    func applyObservedTime(_ seconds: Double, tickDelta: Double = 0.1, token: UUID? = nil) {
+        guard seconds.isFinite else { return }
+        // Ignore stale AVPlayer periodic ticks while a seek is in flight so the scrubber never snaps back.
+        if isSeeking || pendingSeekTarget != nil { return }
+        let clamped = max(0, seconds)
+        time = clamped
+        if !isScrubbingTimeline {
+            scrubPreviewTime = clamped
+        }
+        if longPressScrub == nil && !isScrubbingTimeline {
+            evaluateIntervals(currentTime: clamped, tickDelta: tickDelta, token: token ?? generation)
+        }
+        if !isSeeking && isItemReady {
+            previousObservedTime = clamped
+        }
+    }
+
     private func evaluateIntervals(currentTime: Double, tickDelta: Double, token: UUID) {
         let prefs = LibraryStore.shared.preferences
         let triggeredKind = skipPillMachine.update(
@@ -686,12 +696,19 @@ final class PlaybackController: NSObject, ObservableObject {
             }
         case .ending:
             autoTriggeredEndingEpisodeID = episode.id
-            if next != nil && LibraryStore.shared.preferences.autoPlayNext {
-                handleEpisodeFinished()
-            } else if let target, target < duration - 2 {
+            cancelAutoPlayCountdown()
+            if let target, duration > 0, target < duration - 2 {
                 seek(target)
+            } else if next != nil {
+                save(completed: true)
+                playNext()
             } else {
-                handleEpisodeFinished()
+                save(completed: true)
+                if let onPlaybackEndedClose {
+                    onPlaybackEndedClose()
+                } else {
+                    stop(force: true)
+                }
             }
         }
     }
@@ -958,6 +975,8 @@ final class PlaybackController: NSObject, ObservableObject {
         episode = target
         time = 0
         duration = 0
+        pendingSeekTarget = nil
+        activeSeekToken = nil
         autoSkippedOpeningEpisodeID = nil
         autoTriggeredEndingEpisodeID = nil
         start(at: position)
@@ -977,7 +996,10 @@ final class PlaybackController: NSObject, ObservableObject {
             return
         }
         let token = generation
+        let seekToken = UUID()
+        activeSeekToken = seekToken
         isSeeking = true
+        pendingSeekTarget = seconds
         time = seconds
         scrubPreviewTime = seconds
         previousObservedTime = seconds
@@ -991,7 +1013,11 @@ final class PlaybackController: NSObject, ObservableObject {
                     completion?(false)
                     return
                 }
-                self.isSeeking = false
+                if self.activeSeekToken == seekToken {
+                    self.activeSeekToken = nil
+                    self.isSeeking = false
+                    self.pendingSeekTarget = nil
+                }
                 if finished {
                     self.previousObservedTime = seconds
                 }
@@ -1035,6 +1061,8 @@ final class PlaybackController: NSObject, ObservableObject {
         skipPillPhase = .hidden
         lastObserverWallClock = nil
         isSeeking = false
+        pendingSeekTarget = nil
+        activeSeekToken = nil
         isResolvingStream = false
         isStalled = false
         isItemReady = false
@@ -1683,10 +1711,9 @@ struct PlayerView: View {
             }
         }
         .sheet(isPresented: $showEpisodePicker) {
-            EpisodePickerView(
+            PlayerEpisodePickerSheet(
                 anime: playback.anime,
                 currentEpisodeID: playback.episode.id,
-                isSheetMode: true,
                 onSelectEpisode: { selected in
                     playback.selectEpisode(selected)
                     showEpisodePicker = false
@@ -1698,6 +1725,7 @@ struct PlayerView: View {
                     showEpisodePicker = false
                 }
             )
+            .equatable()
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
             #if os(macOS)
@@ -1939,22 +1967,25 @@ struct PlayerView: View {
         VStack(spacing: 10) {
             // Interactive timeline scrubber inside Liquid Glass capsule.
             HStack(spacing: 10) {
-                Text(formatTime(playback.isScrubbingTimeline ? playback.scrubPreviewTime : playback.time))
+                Text(formatTime(playback.displayTime))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.9))
 
                 Slider(
                     value: Binding(
-                        get: { playback.isScrubbingTimeline ? playback.scrubPreviewTime : playback.time },
+                        get: { playback.displayTime },
                         set: { playback.scrubPreviewTime = $0 }
                     ),
                     in: 0...max(playback.duration, 1),
                     onEditingChanged: { editing in
-                        playback.isScrubbingTimeline = editing
                         if editing {
+                            playback.scrubPreviewTime = playback.displayTime
+                            playback.isScrubbingTimeline = true
                             playback.controlsVisible = true
                         } else {
-                            playback.seek(playback.scrubPreviewTime)
+                            let target = playback.scrubPreviewTime
+                            playback.seek(target)
+                            playback.isScrubbingTimeline = false
                             playback.scheduleControlsAutoHide()
                         }
                     }
@@ -2132,5 +2163,30 @@ struct PlayerView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%d:%02d", m, s)
+    }
+}
+
+/// Equatable wrapper that isolates EpisodePickerView from high-frequency `playback.time` ticks
+/// so menus and download buttons inside the sheet never blink or dismiss while video is playing.
+private struct PlayerEpisodePickerSheet: View, Equatable {
+    let anime: Anime
+    let currentEpisodeID: String
+    let onSelectEpisode: (Episode) -> Void
+    let onSelectDub: (DubTrack) -> Void
+    let onDismiss: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.anime == rhs.anime && lhs.currentEpisodeID == rhs.currentEpisodeID
+    }
+
+    var body: some View {
+        EpisodePickerView(
+            anime: anime,
+            currentEpisodeID: currentEpisodeID,
+            isSheetMode: true,
+            onSelectEpisode: onSelectEpisode,
+            onSelectDub: onSelectDub,
+            onDismiss: onDismiss
+        )
     }
 }
