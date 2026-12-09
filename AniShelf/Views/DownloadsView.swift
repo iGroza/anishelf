@@ -4,6 +4,8 @@ struct DownloadsView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var downloads: DownloadManager
     @State private var selection: PlaybackSelection?
+    @State private var confirmDeleteAll = false
+    @State private var animePendingDelete: Anime?
 
     private var grouped: [(anime: Anime, records: [DownloadRecord])] {
         Dictionary(grouping: downloads.records, by: { $0.anime.id })
@@ -31,6 +33,12 @@ struct DownloadsView: View {
 
     var body: some View {
         List {
+            Section {
+                storageOverviewCard
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    .listRowBackground(Color.clear)
+            }
+
             if !downloads.records.isEmpty {
                 Section {
                     summaryPills
@@ -61,10 +69,28 @@ struct DownloadsView: View {
                             }
                     }
                 } header: {
-                    NavigationLink { DetailView(animeID: group.anime.id) } label: {
-                        Text(group.anime.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(ShelfStyle.accent)
+                    HStack {
+                        NavigationLink { DetailView(animeID: group.anime.id) } label: {
+                            Text(group.anime.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ShelfStyle.accent)
+                        }
+                        Spacer()
+                        let animeBytes = downloads.sizeBytes(forAnimeID: group.anime.id)
+                        if animeBytes > 0 {
+                            Text(DownloadStorageCalculator.formatted(animeBytes))
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Button(role: .destructive) {
+                            animePendingDelete = group.anime
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Удалить все загрузки: \(group.anime.title)")
                     }
                     .textCase(nil)
                 }
@@ -82,7 +108,38 @@ struct DownloadsView: View {
         .scrollContentBackground(.hidden)
         .shelfBackground()
         .navigationTitle("Загрузки")
+        .onAppear { downloads.refreshStorageStats() }
         .playerPresentation(selection: $selection)
+        .confirmationDialog(
+            "Удалить все загрузки?",
+            isPresented: $confirmDeleteAll,
+            titleVisibility: .visible
+        ) {
+            Button("Удалить все загрузки", role: .destructive) {
+                ShelfHaptics.impact(.medium)
+                downloads.removeAllDownloads()
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Активные загрузки будут отменены, а все скачанные серии (\(DownloadStorageCalculator.formatted(downloads.totalDownloadedBytes))) удалены с устройства.")
+        }
+        .confirmationDialog(
+            "Удалить загрузки тайтла?",
+            isPresented: Binding(
+                get: { animePendingDelete != nil },
+                set: { if !$0 { animePendingDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let anime = animePendingDelete {
+                Button("Удалить все серии «\(anime.title)»", role: .destructive) {
+                    ShelfHaptics.impact(.medium)
+                    downloads.removeAll(forAnimeID: anime.id)
+                    animePendingDelete = nil
+                }
+            }
+            Button("Отмена", role: .cancel) { animePendingDelete = nil }
+        }
         .alert(
             "Загрузка",
             isPresented: Binding(
@@ -94,6 +151,44 @@ struct DownloadsView: View {
         } message: {
             Text(downloads.errorMessage ?? "")
         }
+    }
+
+    private var storageOverviewCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Загрузки на диске")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(DownloadStorageCalculator.formatted(downloads.totalDownloadedBytes))
+                        .font(.title3.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text("Свободно")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(DownloadStorageCalculator.formatted(downloads.deviceFreeBytes))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(ShelfStyle.accent)
+                }
+            }
+
+            if !downloads.records.isEmpty {
+                Button(role: .destructive) {
+                    confirmDeleteAll = true
+                } label: {
+                    Label("Удалить все загрузки", systemImage: "trash")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .shelfGlassButton()
+                .tint(.orange)
+            }
+        }
+        .padding(16)
+        .shelfGlass(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
     private var summaryPills: some View {
@@ -148,12 +243,21 @@ struct DownloadsView: View {
                     Text(record.episode.title)
                         .font(.subheadline.weight(.medium))
 
-                    Text(status(record))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3)
-                        .shelfGlass(pillVariant(for: record.status), in: Capsule())
+                    HStack(spacing: 8) {
+                        Text(status(record))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                            .shelfGlass(pillVariant(for: record.status), in: Capsule())
+
+                        let epBytes = downloads.sizeBytes(forEpisodeID: record.id)
+                        if epBytes > 0 {
+                            Text(DownloadStorageCalculator.formatted(epBytes))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
                 Spacer()

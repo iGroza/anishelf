@@ -11,7 +11,7 @@ struct DetailView: View {
     @State private var expandedDescription = false
 
     private func primaryEpisode(for anime: Anime) -> Episode? {
-        let sorted = anime.sortedEpisodes
+        let sorted = library.resolvedDub(for: anime).sortedEpisodes
         if let inProgress = sorted.first(where: {
             if let prog = library.progressFor($0), !prog.completed, prog.seconds > 0 { return true }
             return false
@@ -84,6 +84,21 @@ struct DetailView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .toolbar {
+            if let anime, downloads.records.contains(where: { $0.anime.id == anime.id }) {
+                ToolbarItem(placement: .automatic) {
+                    Menu {
+                        Button("Удалить все загрузки тайтла", systemImage: "trash", role: .destructive) {
+                            ShelfHaptics.impact(.medium)
+                            downloads.removeAll(forAnimeID: anime.id)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("Действия с тайтлом")
+                }
+            }
+        }
         .task { await load() }
         .refreshable { await load() }
         .playerPresentation(selection: $selection)
@@ -159,7 +174,7 @@ struct DetailView: View {
                                 Text(String(year))
                             }
                             Text("·")
-                            Text("Серий: \(anime.sortedEpisodes.count)")
+                            Text("Серий: \(library.resolvedDub(for: anime).sortedEpisodes.count)")
                         }
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.78))
@@ -237,29 +252,22 @@ struct DetailView: View {
         }
     }
 
+    private var initialPickerQuery: String {
+        let args = ProcessInfo.processInfo.arguments
+        if let idx = args.firstIndex(of: "-anishelf-picker-query"), idx + 1 < args.count {
+            return args[idx + 1]
+        }
+        return ""
+    }
+
     private func episodes(_ anime: Anime) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Серии").font(.title3.bold())
-                Spacer()
-                if loading { ProgressView().controlSize(.small) }
-            }
-            if anime.sortedEpisodes.isEmpty {
-                ContentUnavailableView(
-                    "Серий пока нет",
-                    systemImage: "clock",
-                    description: Text("Добавьте тайтл на полку, чтобы отслеживать новые серии.")
-                )
-            } else {
-                LazyVStack(spacing: 10) {
-                    ForEach(anime.sortedEpisodes) { episode in
-                        EpisodeListRow(anime: anime, episode: episode) {
-                            ShelfHaptics.impact(.light)
-                            selection = PlaybackSelection(anime: anime, episode: episode)
-                        }
-                    }
-                }
-            }
+        EpisodePickerView(
+            anime: anime,
+            currentEpisodeID: nil,
+            isSheetMode: false,
+            initialQuery: initialPickerQuery
+        ) { episode in
+            selection = PlaybackSelection(anime: anime, episode: episode)
         }
     }
 
@@ -272,136 +280,40 @@ struct DetailView: View {
                 ?? downloads.records.first(where: { $0.anime.id == animeID })?.anime
         }
         do {
-            let result = try await AnimeAPI.shared.detail(id: animeID)
+            var result = try await AnimeAPI.shared.detail(id: animeID)
             try Task.checkCancellation()
             anime = result
             error = nil
             library.updateAnime(result)
+
+            if let shikiID = result.shikimori?.id {
+                let kodikDubs = await KodikService.shared.fetchDubTracks(shikimoriID: shikiID)
+                try Task.checkCancellation()
+                if !kodikDubs.isEmpty {
+                    let baseTrack = DubTrack(
+                        id: "aniliberty-default",
+                        title: "AniLibria",
+                        source: "AniLiberty",
+                        episodes: result.sortedEpisodes
+                    )
+                    result.dubs = [baseTrack] + kodikDubs
+                    anime = result
+                    library.updateAnime(result)
+
+                    let args = ProcessInfo.processInfo.arguments
+                    if let idx = args.firstIndex(of: "-anishelf-select-dub"), idx + 1 < args.count {
+                        let targetDub = args[idx + 1]
+                        if let matched = result.availableDubs.first(where: {
+                            $0.title.localizedCaseInsensitiveContains(targetDub)
+                        }) {
+                            library.setPreferredDub(matched.id, for: result.id)
+                        }
+                    }
+                }
+            }
         } catch is CancellationError {
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
-        }
-    }
-}
-
-private struct EpisodeListRow: View {
-    let anime: Anime
-    let episode: Episode
-    let play: () -> Void
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var downloads: DownloadManager
-
-    private var record: DownloadRecord? { downloads.records.first { $0.id == episode.id } }
-    private var progress: PlaybackProgress? { library.progressFor(episode) }
-    private var playable: Bool {
-        downloads.localURL(episodeID: episode.id) != nil
-            || episode.streamURL(quality: library.preferences.quality) != nil
-    }
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Button(action: play) {
-                HStack(spacing: 12) {
-                    Image(systemName: progress?.completed == true ? "checkmark.circle.fill" : "play.circle.fill")
-                        .font(.title2)
-                        .foregroundStyle(ShelfStyle.accent)
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(episode.title)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-
-                        HStack(spacing: 8) {
-                            if progress?.completed == true {
-                                Text("Просмотрено")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                            } else if let progress, progress.duration > 0, progress.seconds > 0 {
-                                ProgressView(value: min(1, max(0, progress.seconds / progress.duration)))
-                                    .tint(ShelfStyle.accent)
-                                    .frame(maxWidth: 140)
-                            } else if !playable {
-                                Text("Видео пока недоступно")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            if let record {
-                                Text(downloadLabel(for: record))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(record.status == .failed ? Color.orange : .white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .shelfGlass(
-                                        record.status == .completed
-                                            ? .tinted(ShelfStyle.accent)
-                                            : (record.status == .failed ? .tinted(.orange) : .clear),
-                                        in: Capsule()
-                                    )
-                            }
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!playable)
-
-            Menu {
-                if let record {
-                    if record.status == .failed {
-                        Button("Повторить загрузку", systemImage: "arrow.clockwise") {
-                            ShelfHaptics.impact(.light)
-                            downloads.retry(record)
-                        }
-                    }
-                    Button("Удалить загрузку", systemImage: "trash", role: .destructive) {
-                        ShelfHaptics.impact(.light)
-                        downloads.remove(record)
-                    }
-                } else {
-                    Button("Скачать", systemImage: "arrow.down.circle") {
-                        ShelfHaptics.impact(.medium)
-                        downloads.enqueue(anime: anime, episode: episode)
-                    }
-                    .disabled(episode.streamURL(quality: library.preferences.quality) == nil)
-                }
-                if progress?.completed == true {
-                    Button("Снять отметку просмотра", systemImage: "circle") {
-                        ShelfHaptics.impact(.light)
-                        library.markUnwatched(episode)
-                    }
-                } else {
-                    Button("Отметить просмотренным", systemImage: "checkmark.circle") {
-                        ShelfHaptics.success()
-                        library.markWatched(episode)
-                        Task { await downloads.reconcile() }
-                    }
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 34, height: 34)
-                    .shelfGlass(.interactive(nil), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Действия: \(episode.title)")
-        }
-        .padding(13)
-        .background(ShelfStyle.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.75)
-        )
-    }
-
-    private func downloadLabel(for record: DownloadRecord) -> String {
-        switch record.status {
-        case .completed: return "Скачано"
-        case .failed: return "Ошибка"
-        case .queued: return "В очереди"
-        case .downloading: return "\(Int(min(1, max(0, record.progress)) * 100))%"
         }
     }
 }

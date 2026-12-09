@@ -20,11 +20,53 @@ struct DownloadRecord: Codable, Identifiable {
     var quality: VideoQuality?
 }
 
+enum DownloadStorageCalculator {
+    static func sizeBytes(at url: URL) -> Int64 {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
+        if !isDir.boolValue {
+            let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey])
+            return Int64(values?.totalFileAllocatedSize ?? values?.fileAllocatedSize ?? values?.fileSize ?? 0)
+        }
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey],
+            options: []
+        ) else { return 0 }
+
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(
+                forKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey]
+            ), values.isRegularFile == true else { continue }
+            total += Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? values.fileSize ?? 0)
+        }
+        return total
+    }
+
+    static func deviceFreeSpaceBytes() -> Int64 {
+        let home = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        let values = try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        return Int64(values?.volumeAvailableCapacity ?? 0)
+    }
+
+    static func formatted(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
+}
+
 @MainActor
 final class DownloadManager: NSObject, ObservableObject {
     static let shared = DownloadManager()
 
     @Published private(set) var records: [DownloadRecord] = []
+    @Published private(set) var episodeSizes: [String: Int64] = [:]
+    @Published private(set) var totalDownloadedBytes: Int64 = 0
+    @Published private(set) var deviceFreeBytes: Int64 = 0
     @Published var errorMessage: String?
 
     private let persistenceName = "downloads.json"
@@ -48,7 +90,8 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func makeSession(automatic: Bool) -> AVAssetDownloadURLSession {
         let suffix = automatic ? "automatic" : "manual"
-        let configuration = URLSessionConfiguration.background(withIdentifier: "personal.anishelf.downloads.\(suffix)")
+        let prefix = Bundle.main.bundleIdentifier ?? "dev.igroza.AniShelf"
+        let configuration = URLSessionConfiguration.background(withIdentifier: "\(prefix).downloads.\(suffix)")
         configuration.isDiscretionary = automatic
         configuration.sessionSendsLaunchEvents = true
         configuration.allowsCellularAccess = true
@@ -83,6 +126,77 @@ final class DownloadManager: NSObject, ObservableObject {
         removeRecords(episodeIDs: [record.id])
     }
 
+    func removeAll(forAnimeID animeID: Int) {
+        let ids = Set(records.filter { $0.anime.id == animeID }.map(\.id))
+        guard !ids.isEmpty else { return }
+        for id in ids { suppressedEpisodeIDs.insert(id) }
+        removeRecords(episodeIDs: ids)
+    }
+
+    func removeAllDownloads() {
+        let allIDs = Set(records.map(\.id))
+        for task in tasks.values {
+            task.cancel()
+        }
+        tasks.removeAll()
+        for record in records {
+            deleteAsset(relativePath: record.localPath)
+            deleteAsset(relativePath: record.pendingPath)
+        }
+        records.removeAll()
+        suppressedEpisodeIDs.formUnion(allIDs)
+        cleanupOrphanDownloadFiles()
+        _ = persist()
+        refreshStorageStats()
+    }
+
+    func sizeBytes(forEpisodeID episodeID: String) -> Int64 {
+        episodeSizes[episodeID] ?? 0
+    }
+
+    func sizeBytes(forAnimeID animeID: Int) -> Int64 {
+        records
+            .filter { $0.anime.id == animeID }
+            .reduce(Int64(0)) { $0 + (episodeSizes[$1.id] ?? 0) }
+    }
+
+    func refreshStorageStats() {
+        var sizes: [String: Int64] = [:]
+        var total: Int64 = 0
+        for record in records {
+            var bytes: Int64 = 0
+            if let path = record.localPath, let url = assetURL(relativePath: path) {
+                bytes += DownloadStorageCalculator.sizeBytes(at: url)
+            }
+            if let pending = record.pendingPath,
+               pending != record.localPath,
+               let url = assetURL(relativePath: pending) {
+                bytes += DownloadStorageCalculator.sizeBytes(at: url)
+            }
+            if bytes > 0 {
+                sizes[record.id] = bytes
+                total += bytes
+            }
+        }
+        episodeSizes = sizes
+        totalDownloadedBytes = total
+        deviceFreeBytes = DownloadStorageCalculator.deviceFreeSpaceBytes()
+    }
+
+    private func cleanupOrphanDownloadFiles() {
+        let fm = FileManager.default
+        let libraryURL = URL(fileURLWithPath: Self.libraryRootPath, isDirectory: true)
+        if let items = try? fm.contentsOfDirectory(at: libraryURL, includingPropertiesForKeys: nil) {
+            for item in items where item.lastPathComponent.hasPrefix("com.apple.UserManagedAssets") {
+                if let children = try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: nil) {
+                    for child in children {
+                        deleteAsset(relativePath: Self.relativeAssetPath(for: child))
+                    }
+                }
+            }
+        }
+    }
+
     private func removeRecords(episodeIDs: Set<String>) {
         guard !episodeIDs.isEmpty else { return }
         let removed = records.filter { episodeIDs.contains($0.id) }
@@ -96,6 +210,7 @@ final class DownloadManager: NSObject, ObservableObject {
             deleteAsset(relativePath: current.pendingPath)
         }
         _ = persist()
+        refreshStorageStats()
         drainQueue()
     }
 
@@ -197,11 +312,20 @@ final class DownloadManager: NSObject, ObservableObject {
                 records[index].pendingPath = nil
                 records[index].status = .failed
                 records[index].error = "Загрузка прервана. Нажмите «Повторить»."
+            } else if records[index].status == .failed,
+                      let err = records[index].error,
+                      err.contains("неподдерживаемый путь видео") {
+                // Self-heal records that failed under the old strict bundle-prefix check.
+                records[index].status = .queued
+                records[index].error = nil
+                records[index].attemptID = nil
+                records[index].pendingPath = nil
             }
         }
 
         restored = true
         runAutoCleanup()
+        refreshStorageStats()
         guard persist() else { return }
         drainQueue()
     }
@@ -288,23 +412,72 @@ final class DownloadManager: NSObject, ObservableObject {
             .path
     }
 
-    nonisolated static func relativeAssetPath(for url: URL, libraryRoot: String? = nil) -> String? {
+    /// Canonicalizes a file URL even if the leaf `.movpkg` does not exist yet
+    /// (which is common during `willDownloadTo` on iOS where `/var` -> `/private/var`
+    /// symlink resolution only applies to existing paths).
+    nonisolated static func canonicalPath(for url: URL) -> String {
+        let standardized = url.standardizedFileURL
+        let fm = FileManager.default
+        var existing = standardized
+        var trailing: [String] = []
+        while !fm.fileExists(atPath: existing.path) {
+            let parent = existing.deletingLastPathComponent()
+            if parent.path == existing.path { break }
+            trailing.append(existing.lastPathComponent)
+            existing = parent
+        }
+        var resolved = existing.resolvingSymlinksInPath().standardizedFileURL
+        for component in trailing.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        var finalPath = resolved.standardizedFileURL.path
+        if finalPath.hasPrefix("/var/") {
+            finalPath = "/private" + finalPath
+        } else if finalPath.hasPrefix("/tmp/") {
+            finalPath = "/private" + finalPath
+        }
+        return finalPath
+    }
+
+    nonisolated static func relativeAssetPath(
+        for url: URL,
+        libraryRoot: String? = nil,
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier
+    ) -> String? {
         guard url.isFileURL else { return nil }
-        let rootPath = libraryRoot ?? libraryRootPath
-        let normalizedRoot = URL(fileURLWithPath: rootPath, isDirectory: true)
-            .resolvingSymlinksInPath()
-            .standardizedFileURL
-            .path
-        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootURL = URL(fileURLWithPath: libraryRoot ?? libraryRootPath, isDirectory: true)
+        let normalizedRoot = canonicalPath(for: rootURL)
+        let path = canonicalPath(for: url)
         guard path.hasPrefix(normalizedRoot + "/") else { return nil }
         let relative = String(path.dropFirst(normalizedRoot.count + 1))
         let components = relative.split(separator: "/")
         guard components.count >= 2 else { return nil }
+
+        // 1. iOS/macOS system-managed HLS assets: Library/com.apple.UserManagedAssets*/...
         let managed = components[0].hasPrefix("com.apple.UserManagedAssets")
-        let sessionCache = ["manual", "automatic"].contains {
-            relative.hasPrefix("Caches/com.apple.nsurlsessiond/Downloads/personal.anishelf.downloads.\($0)/")
-                || relative.hasPrefix("Caches/com.apple.nsurlsessiond/Downloads/app.anishelf.downloads.\($0)/")
+
+        // 2. nsurlsessiond background downloads under Library/Caches/com.apple.nsurlsessiond/Downloads/<bundleID-or-session>/...
+        var allowedDownloadRoots: Set<String> = [
+            "dev.igroza.AniShelf",
+            "dev.agkirill.AniShelf",
+            "personal.anishelf.app",
+            "personal.anishelf.downloads.manual",
+            "personal.anishelf.downloads.automatic",
+            "app.anishelf.downloads.manual",
+            "app.anishelf.downloads.automatic"
+        ]
+        if let bundleIdentifier, !bundleIdentifier.isEmpty {
+            allowedDownloadRoots.insert(bundleIdentifier)
+            allowedDownloadRoots.insert("\(bundleIdentifier).downloads.manual")
+            allowedDownloadRoots.insert("\(bundleIdentifier).downloads.automatic")
         }
+
+        let sessionCache = components.count >= 5
+            && components[0] == "Caches"
+            && components[1] == "com.apple.nsurlsessiond"
+            && components[2] == "Downloads"
+            && allowedDownloadRoots.contains(String(components[3]))
+
         guard managed || sessionCache else { return nil }
         return relative
     }
@@ -370,6 +543,7 @@ final class DownloadManager: NSObject, ObservableObject {
             records[index].progress = 1
             records[index].error = nil
             _ = persist()
+            refreshStorageStats()
         } else {
             fail(index: index, message: "Загрузка завершилась без доступного файла. Попробуйте ещё раз.")
         }

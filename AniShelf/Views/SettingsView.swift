@@ -5,6 +5,7 @@ struct SettingsView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var icloud: ICloudProgressSync
     @State private var cacheClearedNotice = false
+    @State private var confirmDeleteAllDownloads = false
 
     var body: some View {
         Form {
@@ -117,6 +118,14 @@ struct SettingsView: View {
             .listRowBackground(ShelfStyle.card)
 
             Section("Хранилище") {
+                LabeledContent("Загрузки на диске", value: DownloadStorageCalculator.formatted(downloads.totalDownloadedBytes))
+                LabeledContent("Свободно на устройстве", value: DownloadStorageCalculator.formatted(downloads.deviceFreeBytes))
+
+                Button("Удалить все загрузки", role: .destructive) {
+                    confirmDeleteAllDownloads = true
+                }
+                .disabled(downloads.records.isEmpty)
+
                 Button("Очистить кэш постеров") {
                     ShelfHaptics.impact(.light)
                     Task {
@@ -147,6 +156,20 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
         .shelfBackground()
         .navigationTitle("Настройки")
+        .onAppear { downloads.refreshStorageStats() }
+        .confirmationDialog(
+            "Удалить все загрузки?",
+            isPresented: $confirmDeleteAllDownloads,
+            titleVisibility: .visible
+        ) {
+            Button("Удалить все загрузки", role: .destructive) {
+                ShelfHaptics.impact(.medium)
+                downloads.removeAllDownloads()
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Активные загрузки будут отменены, а все скачанные серии (\(DownloadStorageCalculator.formatted(downloads.totalDownloadedBytes))) удалены с устройства.")
+        }
         .onChange(of: library.preferences.lookAhead) { _, _ in
             Task { await downloads.reconcile() }
         }
